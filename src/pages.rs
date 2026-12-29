@@ -11,7 +11,7 @@ use crate::draw::{self, GREEN};
 use crate::glass::Look;
 use crate::lyrics_view::bold;
 
-const GAP: f32 = 12.0;
+pub const GAP: f32 = 12.0;
 /// Text below the cover of a card.
 const CARD_TEXT: f32 = 46.0;
 
@@ -24,7 +24,7 @@ pub enum Filter {
 }
 
 /// What a click on a page asks for. Done after the page is drawn.
-enum Action {
+pub enum Action {
     Open(Set),
     Play(Play),
     Login,
@@ -41,7 +41,7 @@ pub fn liked_songs() -> Set {
 }
 
 impl Launcher {
-    fn act(&mut self, action: Option<Action>) {
+    pub fn act(&mut self, action: Option<Action>) {
         match action {
             Some(Action::Open(set)) => self.open = Some(set),
             Some(Action::Play(what)) => self.play(what),
@@ -175,7 +175,7 @@ impl Launcher {
         action
     }
 
-    fn song_shelf(
+    pub fn song_shelf(
         &mut self,
         ui: &mut Ui,
         title: &str,
@@ -217,7 +217,7 @@ impl Launcher {
     }
 
     /// One row of cards, with arrows to move it. Returns the clicked card.
-    fn shelf(
+    pub fn shelf(
         &mut self,
         ui: &mut Ui,
         title: &str,
@@ -512,7 +512,7 @@ impl Launcher {
         }
     }
 
-    fn cover(&mut self, ui: &Ui, rect: Rect, url: Option<&str>, radius: f32) {
+    pub fn cover(&mut self, ui: &Ui, rect: Rect, url: Option<&str>, radius: f32) {
         match url.and_then(|url| self.images.get(url)) {
             Some((id, _)) => egui::Image::new((id, rect.size()))
                 .corner_radius(radius as u8)
@@ -549,12 +549,12 @@ fn card_size(width: f32, columns: usize) -> Vec2 {
     vec2(side, side + CARD_TEXT)
 }
 
-fn card_cover(card: Rect) -> Rect {
+pub fn card_cover(card: Rect) -> Rect {
     Rect::from_min_size(card.min, Vec2::splat(card.width())).shrink(5.0)
 }
 
 /// Click area and hover light of a card.
-fn card_base(ui: &mut Ui, rect: Rect, id: (&str, usize), label: &str) -> bool {
+pub fn card_base(ui: &mut Ui, rect: Rect, id: (&str, usize), label: &str) -> bool {
     let response = ui.interact(rect, ui.scope_id().with(("card", id)), Sense::click());
     name(&response, label);
     if response.hovered() || response.has_focus() {
@@ -564,7 +564,7 @@ fn card_base(ui: &mut Ui, rect: Rect, id: (&str, usize), label: &str) -> bool {
     response.clicked()
 }
 
-fn card_text(ui: &Ui, rect: Rect, title: &str, about: &str, now: bool) {
+pub fn card_text(ui: &Ui, rect: Rect, title: &str, about: &str, now: bool) {
     let top = card_cover(rect).bottom();
     let (left, width) = (rect.left() + 7.0, rect.width() - 14.0);
     let color = if now { GREEN } else { Color32::WHITE };
@@ -572,7 +572,7 @@ fn card_text(ui: &Ui, rect: Rect, title: &str, about: &str, now: bool) {
     one_line(ui, about, 11.5, SOFT, pos2(left, top + 23.0), width);
 }
 
-fn title(ui: &Ui, text: &str, size: f32, at: egui::Pos2, width: f32) {
+pub fn title(ui: &Ui, text: &str, size: f32, at: egui::Pos2, width: f32) {
     let font: FontId = bold(size);
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, Color32::WHITE);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);

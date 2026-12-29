@@ -37,7 +37,10 @@ pub struct Song {
 pub enum Source {
     Liked,
     Recent,
+    /// Favourites of the last weeks.
     Top,
+    /// Favourites of about a year.
+    TopYear,
     Search(String),
     Playlist(String),
     Album(String),
@@ -85,6 +88,51 @@ pub struct List {
     next: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Artist {
+    pub name: String,
+    pub picture: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub picture: Option<String>,
+    pub link: Option<String>,
+    pub followers: Option<u64>,
+    pub liked: Option<u64>,
+    pub playlists: Option<u64>,
+    pub albums: Option<u64>,
+    pub artists: Vec<Artist>,
+}
+
+impl Profile {
+    /// Such as "120 liked songs • 1 playlist". Leaves out what Spotify did not tell.
+    pub fn about(&self) -> String {
+        let parts = [
+            (self.liked, "liked song"),
+            (self.playlists, "playlist"),
+            (self.albums, "album"),
+            (self.followers, "follower"),
+        ];
+        let parts = parts.into_iter().filter_map(|(count, word)| {
+            let count = count?;
+            Some(format!(
+                "{count} {word}{}",
+                if count == 1 { "" } else { "s" }
+            ))
+        });
+        parts.collect::<Vec<_>>().join(" • ")
+    }
+}
+
+#[derive(Default)]
+pub struct ProfilePage {
+    pub data: Option<Profile>,
+    pub loading: bool,
+    pub failed: bool,
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Login {
     #[default]
@@ -98,6 +146,7 @@ pub struct Shared {
     pub login: Login,
     pub lists: HashMap<Source, List>,
     pub shelves: HashMap<Kind, Shelf>,
+    pub profile: ProfilePage,
     /// The saved login is from before Home and playlists. Those need a new one.
     pub old_login: bool,
     pub error: Option<String>,
@@ -112,6 +161,7 @@ pub enum Request {
     PlayerToken,
     MoreSongs(Source),
     MoreSets(Kind),
+    Profile,
     Play { device: String, what: Play },
 }
 
@@ -146,7 +196,7 @@ impl Play {
 impl Request {
     /// These must not wait behind long lists.
     fn is_urgent(&self) -> bool {
-        !matches!(self, Self::MoreSongs(_) | Self::MoreSets(_))
+        !matches!(self, Self::MoreSongs(_) | Self::MoreSets(_) | Self::Profile)
     }
 }
 
@@ -227,6 +277,7 @@ impl Worker {
                 }),
                 Request::MoreSongs(source) => self.more_songs(&source),
                 Request::MoreSets(kind) => self.more_sets(kind),
+                Request::Profile => self.profile(),
                 Request::Play { device, what } => self.play(&device, &what),
             };
             if let Err(message) = result {
@@ -354,7 +405,7 @@ impl Worker {
         }
         list.next += count;
         list.done = match source {
-            Source::Recent | Source::Top => true,
+            Source::Recent | Source::Top | Source::TopYear => true,
             Source::Search(_) if list.next + SEARCH_PAGE > SEARCH_LAST => true,
             _ => count == 0 || page["next"].is_null(),
         };
@@ -382,6 +433,41 @@ impl Worker {
         shelf.sets.extend(items.iter().filter_map(|v| set(kind, v)));
         shelf.next += items.len();
         shelf.done = items.is_empty() || page["next"].is_null();
+        Ok(())
+    }
+
+    fn profile(&mut self) -> Result<(), String> {
+        let me = self.get(&format!("{API}/me"));
+        {
+            let mut shared = self.shared.lock().unwrap();
+            // Gone after a logout.
+            if !shared.profile.loading {
+                return Ok(());
+            }
+            shared.profile.failed = me.is_err();
+            shared.profile.loading = me.is_ok();
+        }
+        let mut found = profile(&me?);
+        // Show the name and picture at once. The rest is extra, so problems there stay quiet.
+        self.shared.lock().unwrap().profile.data = Some(found.clone());
+        self.ctx.request_repaint();
+        let mut total = |path: &str| {
+            let page = self.get(&format!("{API}/me/{path}?limit=1")).ok()?;
+            page["total"].as_u64()
+        };
+        found.liked = total("tracks");
+        found.playlists = total("playlists");
+        found.albums = total("albums");
+        if let Ok(page) = self.get(&format!(
+            "{API}/me/top/artists?limit=20&time_range=short_term"
+        )) {
+            found.artists = artists_of(&page);
+        }
+        let mut shared = self.shared.lock().unwrap();
+        if shared.profile.loading {
+            shared.profile.loading = false;
+            shared.profile.data = Some(found);
+        }
         Ok(())
     }
 
@@ -435,6 +521,7 @@ fn songs_url(source: &Source, start: usize) -> String {
         Source::Liked => format!("{API}/me/tracks?limit={PAGE}&offset={start}&{MARKET}"),
         Source::Recent => format!("{API}/me/player/recently-played?limit={PAGE}"),
         Source::Top => format!("{API}/me/top/tracks?limit={PAGE}&time_range=short_term"),
+        Source::TopYear => format!("{API}/me/top/tracks?limit={PAGE}&time_range=long_term"),
         Source::Search(query) => {
             let q = form_urlencoded::Serializer::new(String::new())
                 .append_pair("q", query)
@@ -481,6 +568,28 @@ fn set(kind: Kind, value: &Value) -> Option<Set> {
         about,
         cover: image_url(&value["images"], 200),
     })
+}
+
+fn profile(me: &Value) -> Profile {
+    let name = me["display_name"].as_str().filter(|n| !n.is_empty());
+    Profile {
+        name: name.or(me["id"].as_str()).unwrap_or("Spotify user").into(),
+        picture: image_url(&me["images"], 160),
+        link: me["external_urls"]["spotify"].as_str().map(Into::into),
+        followers: me["followers"]["total"].as_u64(),
+        ..Default::default()
+    }
+}
+
+fn artists_of(page: &Value) -> Vec<Artist> {
+    let items = page["items"].as_array().into_iter().flatten();
+    let artist = |v: &Value| {
+        Some(Artist {
+            name: v["name"].as_str()?.into(),
+            picture: image_url(&v["images"], 200),
+        })
+    };
+    items.filter_map(artist).collect()
 }
 
 fn artists(value: &Value) -> Option<String> {
@@ -571,6 +680,27 @@ mod tests {
         gone["is_playable"] = false.into();
         assert!(!song(&gone).unwrap().playable);
         assert!(song(&track("a")).unwrap().playable);
+    }
+
+    #[test]
+    fn reads_the_profile() {
+        let me = json!({ "id": "x", "display_name": "Ann", "images": [{ "url": "p", "width": 300 }],
+            "external_urls": { "spotify": "https://open.spotify.com/user/x" } });
+        let mut found = profile(&me);
+        assert_eq!(
+            (found.name.as_str(), found.picture.as_deref()),
+            ("Ann", Some("p"))
+        );
+        assert_eq!(found.about(), "");
+        found.liked = Some(120);
+        found.playlists = Some(1);
+        assert_eq!(found.about(), "120 liked songs • 1 playlist");
+        assert_eq!(
+            profile(&json!({ "id": "x", "display_name": null })).name,
+            "x"
+        );
+        let page = json!({ "items": [{ "name": "A", "images": [] }, null] });
+        assert_eq!(artists_of(&page).len(), 1);
     }
 
     #[test]

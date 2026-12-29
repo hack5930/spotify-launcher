@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod discord;
 mod draw;
 mod glass;
 mod images;
@@ -9,6 +10,7 @@ mod lyrics;
 mod lyrics_view;
 mod pages;
 mod player;
+mod profile;
 mod server;
 
 use std::sync::mpsc::Sender;
@@ -16,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use api::{Login, Play, Request, Set, Shared, Song, Source};
+use discord::{Activity, Discord};
 use draw::{GREEN, button, clock};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Vec2, pos2, vec2};
 use eframe::{egui_wgpu, wgpu};
@@ -84,6 +87,7 @@ enum Tab {
     Search,
     Library,
     Lyrics,
+    Profile,
 }
 
 struct Launcher {
@@ -115,6 +119,9 @@ struct Launcher {
     query: String,
     typed: String,
     typed_at: Option<Instant>,
+    discord: Discord,
+    /// The Discord application ID while it is typed.
+    discord_typed: String,
     /// Problems that stay, such as a second copy of the program.
     broken: Option<String>,
 }
@@ -163,6 +170,12 @@ impl Launcher {
             query: String::new(),
             typed: String::new(),
             typed_at: None,
+            discord: Discord::start(
+                ctx.clone(),
+                load_text("discord_id").filter(|id| discord::is_id(id)),
+                load_text("discord_on").as_deref() == Some("1"),
+            ),
+            discord_typed: String::new(),
             broken,
         }
     }
@@ -616,26 +629,29 @@ impl Launcher {
         }
     }
 
+    fn log_out(&mut self) {
+        if let Some(p) = &self.player {
+            p.disconnect();
+        }
+        self.connected = false;
+        self.device = None;
+        self.playing = None;
+        self.waiting = None;
+        self.open = None;
+        self.tab = Tab::Home;
+        self.ask(Request::Logout);
+    }
+
     fn library_panel(&mut self, ui: &mut egui::Ui) {
         let area = ui.max_rect();
         let bar = Rect::from_min_size(area.min, vec2(area.width(), 40.0));
         self.tabs(ui, Rect::from_min_size(bar.min, vec2(282.0, 40.0)));
 
-        let out = Rect::from_min_max(pos2(bar.right() - 78.0, bar.top()), bar.max);
-        if draw::pill(ui, &self.glass, "Log out", out, None, true) {
-            if let Some(p) = &self.player {
-                p.disconnect();
-            }
-            self.connected = false;
-            self.device = None;
-            self.playing = None;
-            self.waiting = None;
-            self.open = None;
-            self.ask(Request::Logout);
-        }
+        let me = Rect::from_min_max(pos2(bar.right() - 40.0, bar.top()), bar.max);
+        self.profile_button(ui, me);
         let level = Rect::from_min_max(
             pos2(bar.left() + 292.0, bar.top()),
-            pos2(out.left() - 10.0, bar.bottom()),
+            pos2(me.left() - 10.0, bar.bottom()),
         );
         self.glass_slider(ui, level);
 
@@ -659,6 +675,7 @@ impl Launcher {
             (Tab::Search, _) => self.song_list(ui, &Source::Search(self.query.clone()), None, None),
             (_, Some(set)) => self.set_page(ui, &set),
             (Tab::Library, None) => self.library(ui),
+            (Tab::Profile, None) => self.profile_page(ui),
             _ => self.home(ui),
         });
     }
@@ -683,7 +700,10 @@ impl Launcher {
         // The drop gets longer and flatter while it moves.
         let moving = (at - chosen).abs().min(1.0) * (1.0 - (at - chosen).abs().min(1.0)) * 4.0;
         let drop = place(at).expand2(vec2(7.0 * moving, -1.5 * moving));
-        self.glass.draw(ui.painter(), drop, Look::control(0.5));
+        // The profile has its own button, so no tab is chosen then.
+        if self.tab != Tab::Profile {
+            self.glass.draw(ui.painter(), drop, Look::control(0.5));
+        }
         for (i, (tab, name)) in names.into_iter().enumerate() {
             let rect = place(i as f32);
             let response = ui.interact(rect, ui.scope_id().with(name), Sense::click());
@@ -785,6 +805,8 @@ impl eframe::App for Launcher {
                 player.give_token(&token);
             }
         }
+        let playing = self.playing.as_ref().filter(|p| !p.paused);
+        self.discord.show(playing.map(Activity::new));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -852,21 +874,29 @@ fn round_corners(cc: &eframe::CreationContext<'_>) {
     }
 }
 
-/// Settings are small files with one number from 0 to 1.
+/// Settings are small files with one value each.
 fn setting_file(name: &str) -> std::path::PathBuf {
     auth::data_dir().join(format!("{name}.txt"))
 }
 
 fn save_setting(name: &str, value: f32) {
+    save_text(name, &value.to_string());
+}
+
+fn save_text(name: &str, text: &str) {
     if std::fs::create_dir_all(auth::data_dir()).is_ok() {
-        let _ = std::fs::write(setting_file(name), value.to_string());
+        let _ = std::fs::write(setting_file(name), text);
     }
 }
 
+fn load_text(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(setting_file(name)).ok()?;
+    Some(text.trim().to_string())
+}
+
 fn load_setting(name: &str, default: f32) -> f32 {
-    std::fs::read_to_string(setting_file(name))
-        .ok()
-        .and_then(|text| text.trim().parse::<f32>().ok())
+    load_text(name)
+        .and_then(|text| text.parse::<f32>().ok())
         .filter(|v| (0.0..=1.0).contains(v))
         .unwrap_or(default)
 }
