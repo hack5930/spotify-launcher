@@ -1,0 +1,969 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod auth;
+mod draw;
+mod glass;
+mod images;
+mod lyrics;
+mod lyrics_view;
+mod pages;
+mod player;
+mod server;
+
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use api::{Login, Play, Request, Set, Shared, Song, Source};
+use draw::{GREEN, button, clock};
+use eframe::egui::{self, Color32, Rect, RichText, Sense, Vec2, pos2, vec2};
+use glass::{Glass, Look};
+use images::Images;
+use lyrics::{Library, Wanted};
+use lyrics_view::{Action, LyricsView};
+use pages::Filter;
+use player::{Event, Player, Playing};
+
+/// Second-level text: white that lets the glass through.
+const SOFT: Color32 = Color32::from_rgba_premultiplied(178, 178, 178, 178);
+/// Size of the cover in the window.
+const COVER: f32 = 340.0;
+const CARD_HEIGHT: f32 = 216.0;
+/// How far the card reaches over the cover.
+const CARD_OVER: f32 = 50.0;
+/// Height of our own window bar.
+const BAR: f32 = 48.0;
+const ROW: f32 = 52.0;
+/// Search starts by itself after this pause in typing.
+const TYPING_PAUSE: Duration = Duration::from_millis(600);
+/// One notch of the mouse wheel on the time bar, in seconds.
+const WHEEL_SECONDS: f32 = 5.0;
+/// One notch of the mouse wheel on the volume, in percent.
+const WHEEL_PERCENT: f32 = 5.0;
+/// The song jumps when the wheel rests this long, not on every notch.
+const WHEEL_PAUSE: Duration = Duration::from_millis(250);
+
+fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("assets/icon.png is a valid PNG");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
+            .with_inner_size([900.0, 602.0])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_maximize_button(false),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Spotify Launcher",
+        options,
+        Box::new(|cc| Ok(Box::new(Launcher::new(cc)))),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Home,
+    Search,
+    Library,
+    Lyrics,
+}
+
+struct Launcher {
+    shared: Arc<Mutex<Shared>>,
+    requests: Sender<Request>,
+    images: Images,
+    library: Library,
+    lyrics_view: LyricsView,
+    glass: Glass,
+    drift: f32,
+    full_screen: bool,
+    player: Option<Player>,
+    page_loaded: bool,
+    connected: bool,
+    device: Option<String>,
+    playing: Option<Playing>,
+    /// The time bar is held down: which song, and how far along (0 to 1).
+    seeking: Option<(String, f32)>,
+    /// The wheel turned on the time bar: which song, where to, and when.
+    wheeled: Option<(String, Duration, Instant)>,
+    /// Picked before the player was ready. Starts as soon as it is.
+    waiting: Option<Play>,
+    volume: f32,
+    muted: bool,
+    tab: Tab,
+    filter: Filter,
+    /// The playlist or album on screen, in Home or Library.
+    open: Option<Set>,
+    query: String,
+    typed: String,
+    typed_at: Option<Instant>,
+    /// Problems that stay, such as a second copy of the program.
+    broken: Option<String>,
+}
+
+impl Launcher {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        ctx.set_theme(egui::Theme::Dark);
+        round_corners(cc);
+        lyrics_view::add_font(ctx);
+        let (shared, requests) = api::start(ctx.clone());
+        let callbacks = requests.clone();
+        let mut broken = None;
+        let mut player = None;
+        match server::start(move |query| {
+            let _ = callbacks.send(Request::Callback(query));
+        }) {
+            Ok(()) => match Player::new(cc) {
+                Ok(p) => player = Some(p),
+                Err(e) => broken = Some(format!("Player did not start: {e}")),
+            },
+            Err(_) => broken = Some("Launcher is already open, or port 8898 is in use".into()),
+        }
+        Self {
+            shared,
+            requests,
+            images: Images::new(ctx.clone()),
+            library: Library::new(ctx.clone()),
+            lyrics_view: LyricsView::default(),
+            glass: Glass::new(cc, load_setting("glass", 0.4)),
+            drift: 0.0,
+            full_screen: false,
+            player,
+            page_loaded: false,
+            connected: false,
+            device: None,
+            playing: None,
+            seeking: None,
+            wheeled: None,
+            waiting: None,
+            volume: load_setting("volume", 0.5),
+            muted: false,
+            tab: Tab::Home,
+            filter: Filter::default(),
+            open: None,
+            query: String::new(),
+            typed: String::new(),
+            typed_at: None,
+            broken,
+        }
+    }
+
+    fn ask(&self, request: Request) {
+        let _ = self.requests.send(request);
+    }
+
+    fn read_player(&mut self) {
+        let events: Vec<_> = match &self.player {
+            Some(p) => p.events.try_iter().collect(),
+            None => return,
+        };
+        for event in events {
+            match event {
+                Event::Loaded => self.page_loaded = true,
+                Event::NeedsToken => self.ask(Request::PlayerToken),
+                Event::Ready(device) => {
+                    self.device = Some(device);
+                    if let Some(what) = self.waiting.take() {
+                        self.play(what);
+                    }
+                }
+                Event::NotReady => self.device = None,
+                Event::State(playing) => self.playing = playing,
+                Event::Error(message) => {
+                    self.shared.lock().unwrap().error = Some(format!("Player: {message}"));
+                }
+            }
+        }
+    }
+
+    fn play(&mut self, what: Play) {
+        match &self.device {
+            Some(device) => self.ask(Request::Play {
+                device: device.clone(),
+                what,
+            }),
+            None => self.waiting = Some(what),
+        }
+    }
+
+    fn send_volume(&self) {
+        if let Some(p) = &self.player {
+            p.set_volume(if self.muted { 0.0 } else { self.volume });
+        }
+    }
+
+    /// The glass card with title and buttons. It floats over the lower edge of the cover.
+    fn player_controls(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let inset = ((area.width() - 470.0) / 2.0).max(10.0);
+        let card = Rect::from_min_max(
+            pos2(area.left() + inset, area.top() + area.width() - CARD_OVER),
+            pos2(
+                area.right() - inset,
+                area.top() + area.width() - CARD_OVER + CARD_HEIGHT,
+            ),
+        );
+        self.glass.draw(ui.painter(), card, Look::panel(30.0));
+
+        let (title, artist) = match &self.playing {
+            Some(p) => (p.title.as_str(), p.artist.as_str()),
+            None if self.waiting.is_some() => ("Starting player...", ""),
+            None => ("Nothing playing", "Pick a song"),
+        };
+        let line = |y: f32, h: f32| {
+            Rect::from_min_size(
+                pos2(card.left() + 22.0, card.top() + y),
+                vec2(card.width() - 44.0, h),
+            )
+        };
+        let title = RichText::new(title)
+            .font(lyrics_view::bold(19.0))
+            .color(Color32::WHITE);
+        ui.put(line(14.0, 26.0), egui::Label::new(title).truncate());
+        let artist = RichText::new(artist).size(14.0).color(SOFT);
+        ui.put(line(40.0, 20.0), egui::Label::new(artist).truncate());
+        self.time_bar(ui, line(72.0, 5.0));
+
+        let on = self.playing.is_some();
+        let paused = self.playing.as_ref().is_none_or(|p| p.paused);
+        let middle = pos2(card.center().x, card.top() + 126.0);
+        let side = vec2(66.0, 0.0);
+        let glass = &self.glass;
+        let back = button(
+            ui,
+            glass,
+            "Previous",
+            middle - side,
+            21.0,
+            on,
+            |p, c, col| draw::skip(p, c, col, -1.0),
+        );
+        let name = if paused { "Play" } else { "Pause" };
+        let toggle = button(ui, glass, name, middle, 28.0, on, |p, c, col| {
+            draw::play_pause(p, c, col, !paused)
+        });
+        let next = button(ui, glass, "Next", middle + side, 21.0, on, |p, c, col| {
+            draw::skip(p, c, col, 1.0)
+        });
+        let name = if self.full_screen {
+            "Exit full screen (Esc)"
+        } else {
+            "Full screen (F11)"
+        };
+        let corner = pos2(line(0.0, 0.0).right() - 15.0, middle.y);
+        let inward = self.full_screen;
+        let resize = button(ui, glass, name, corner, 16.0, true, |p, c, col| {
+            draw::full_screen(p, c, col, inward)
+        });
+        if let Some(player) = &self.player {
+            if back {
+                player.previous();
+            }
+            if toggle {
+                player.toggle();
+            }
+            if next {
+                player.next();
+            }
+        }
+        if resize {
+            self.set_full_screen(ui.ctx(), !self.full_screen);
+        }
+        self.volume_row(ui, line(172.0, 30.0));
+    }
+
+    /// Replaces the bar of Windows: move the window, minimize, full screen, close.
+    fn window_bar(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR));
+        let grip = ui.interact(
+            bar,
+            ui.scope_id().with("window bar"),
+            Sense::click_and_drag(),
+        );
+        if grip.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if grip.double_clicked() {
+            self.set_full_screen(ui.ctx(), true);
+        }
+        let y = bar.top() + 25.0;
+        draw::logo(ui.painter(), pos2(bar.left() + 28.0, y));
+        ui.painter().text(
+            pos2(bar.left() + 46.0, y),
+            egui::Align2::LEFT_CENTER,
+            "Spotify Launcher",
+            lyrics_view::bold(13.0),
+            SOFT,
+        );
+
+        let pill = Rect::from_min_max(
+            pos2(bar.right() - 118.0, y - 15.0),
+            pos2(bar.right() - 16.0, y + 15.0),
+        );
+        self.glass.draw(ui.painter(), pill, Look::panel(1000.0));
+        let at = |i: f32| pos2(pill.center().x + i * 32.0, y);
+        let glass = &self.glass;
+        let minimize = draw::frame_button(ui, glass, "Minimize", at(-1.0), false, |p, c, s| {
+            p.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], s);
+        });
+        let grow = draw::frame_button(ui, glass, "Fill the screen", at(0.0), false, |p, c, s| {
+            let square = Rect::from_center_size(c, Vec2::splat(8.5));
+            p.rect_stroke(square, 2.5, s, egui::StrokeKind::Middle);
+        });
+        let close = draw::frame_button(ui, glass, "Close", at(1.0), true, |p, c, s| {
+            for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {
+                p.line_segment([c - d, c + d], s);
+            }
+        });
+        if minimize {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if grow {
+            self.set_full_screen(ui.ctx(), true);
+        }
+        if close {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn set_full_screen(&mut self, ctx: &egui::Context, on: bool) {
+        self.full_screen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let (f11, escape) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F11),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if f11 || (escape && self.full_screen) {
+            self.set_full_screen(ctx, !self.full_screen);
+        }
+        // Space must still type in the search box and press focused buttons.
+        let free = ctx.memory(|m| m.focused().is_none());
+        if free
+            && self.playing.is_some()
+            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+            && let Some(player) = &self.player
+        {
+            player.toggle();
+        }
+    }
+
+    fn full_screen_view(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let below = CARD_HEIGHT - CARD_OVER;
+        let side = (full.height() - below - 120.0)
+            .min(full.width() * 0.34)
+            .max(200.0);
+        let area = Rect::from_center_size(
+            pos2(full.left() + full.width() * 0.25, full.center().y),
+            vec2(side, side + below),
+        );
+        self.scene(ui, full, area);
+        self.player_controls(ui, area);
+        let words = Rect::from_min_max(
+            pos2(full.left() + full.width() * 0.48, full.top() + 30.0),
+            pos2(full.right() - full.width() * 0.05, full.bottom() - 30.0),
+        );
+        self.lyrics_panel(ui, words, (full.height() * 0.042).clamp(26.0, 60.0));
+    }
+
+    /// Draws the moving background and the cover. Everything else is glass on top.
+    fn scene(&mut self, ui: &egui::Ui, full: Rect, area: Rect) {
+        let playing = self.playing.as_ref().is_some_and(|p| !p.paused);
+        if playing {
+            // Its own clock, so the background rests while paused.
+            self.drift += ui.input(|i| i.stable_dt).min(0.1);
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let url = self.playing.as_ref().and_then(|p| p.cover.clone());
+        // Asks for the image the first time.
+        let tint = url.as_ref().and_then(|url| self.images.get_big(url));
+        let layers = url.as_ref().and_then(|url| self.images.layers(url));
+        // Bright covers get more shade, so white text stays readable.
+        let light = tint.map_or(0.0, |(_, c)| c.r().max(c.g()).max(c.b()) as f32 / 75.0);
+        let shade = if layers.is_some() {
+            0.22 + 0.33 * light.min(1.0)
+        } else {
+            0.45
+        };
+        let cover = Rect::from_min_size(area.min, Vec2::splat(area.width()));
+        let painter = ui.painter();
+        self.glass.begin(
+            painter,
+            full,
+            self.drift,
+            Some(cover),
+            layers.clone(),
+            shade,
+        );
+        if layers.is_none() {
+            self.glass.draw(painter, cover, Look::panel(22.0));
+            draw::draw_note(ui, cover.center() - vec2(0.0, CARD_OVER / 2.0));
+        }
+    }
+
+    fn lyrics_panel(&mut self, ui: &mut egui::Ui, area: Rect, size: f32) {
+        let Some(p) = &self.playing else {
+            ui.put(
+                area,
+                egui::Label::new(
+                    RichText::new("Play a song to see lyrics")
+                        .size(18.0)
+                        .color(SOFT),
+                ),
+            );
+            return;
+        };
+        let lyrics = self.library.get(
+            || Wanted {
+                uri: p.uri.clone(),
+                title: p.title.clone(),
+                artist: p.first_artist.clone(),
+                length: p.length,
+            },
+            &p.uri,
+        );
+        let action = self
+            .lyrics_view
+            .show(ui, area, size, &p.uri, &lyrics, p.position());
+        match action {
+            Some(Action::Seek(to)) => {
+                if let Some(player) = &self.player {
+                    player.seek(to);
+                }
+            }
+            Some(Action::Retry) => {
+                let uri = p.uri.clone();
+                self.library.retry(&uri);
+            }
+            None => {}
+        }
+        if !p.paused {
+            // Often enough to light up the next line on time.
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn time_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
+        ui.painter()
+            .rect_filled(bar, 2.5, Color32::from_white_alpha(50));
+        let Some(p) = self.playing.as_mut().filter(|p| !p.length.is_zero()) else {
+            self.seeking = None;
+            self.wheeled = None;
+            return;
+        };
+        let response = ui.interact(
+            bar.expand2(vec2(6.0, 10.0)),
+            ui.scope_id().with("time"),
+            Sense::click_and_drag(),
+        );
+        // The song only jumps on release, so the sound does not stutter while sliding.
+        if let Some(part) = draw::scrub(&response, bar, &p.uri, &mut self.seeking)
+            && let Some(player) = &self.player
+        {
+            let to = p.length.mul_f32(part);
+            player.seek(to);
+            p.moved_to(to);
+        }
+        if self.seeking.is_some() || self.wheeled.as_ref().is_some_and(|w| w.0 != p.uri) {
+            self.wheeled = None;
+        }
+        // Also over the two clocks below the bar.
+        let zone = Rect::from_min_max(bar.min - vec2(6.0, 10.0), bar.max + vec2(6.0, 20.0));
+        let notches = draw::wheel(ui, zone);
+        if notches != 0.0 && self.seeking.is_none() {
+            let from = self.wheeled.as_ref().map_or(p.position(), |w| w.1);
+            let to =
+                (from.as_secs_f32() + notches * WHEEL_SECONDS).clamp(0.0, p.length.as_secs_f32());
+            self.wheeled = Some((p.uri.clone(), Duration::from_secs_f32(to), Instant::now()));
+        }
+        if let Some((_, to, at)) = &self.wheeled {
+            let left = WHEEL_PAUSE.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                if let Some(player) = &self.player {
+                    player.seek(*to);
+                    p.moved_to(*to);
+                }
+                self.wheeled = None;
+            } else {
+                ui.ctx().request_repaint_after(left);
+            }
+        }
+        let held = self.seeking.as_ref().filter(|(uri, _)| *uri == p.uri);
+        let position = match (held, &self.wheeled) {
+            (Some((_, part)), _) => p.length.mul_f32(*part),
+            (None, Some((_, to, _))) => *to,
+            _ => p.position(),
+        };
+        let part = position.as_secs_f32() / p.length.as_secs_f32();
+        let done = Rect::from_min_size(bar.min, vec2(bar.width() * part, bar.height()));
+        ui.painter()
+            .rect_filled(done, 2.5, Color32::from_white_alpha(230));
+        if held.is_some() || response.hovered() {
+            let size = if held.is_some() { 8.0 } else { 6.0 };
+            ui.painter()
+                .circle_filled(done.right_center(), size, Color32::WHITE);
+        }
+        let font = egui::FontId::proportional(11.0);
+        let y = bar.bottom() + 5.0;
+        let painter = ui.painter();
+        painter.text(
+            pos2(bar.left(), y),
+            egui::Align2::LEFT_TOP,
+            clock(position),
+            font.clone(),
+            SOFT,
+        );
+        painter.text(
+            pos2(bar.right(), y),
+            egui::Align2::RIGHT_TOP,
+            clock(p.length),
+            font,
+            SOFT,
+        );
+    }
+
+    fn volume_row(&mut self, ui: &mut egui::Ui, row: Rect) {
+        let silent = self.muted || self.volume == 0.0;
+        let name = if self.muted { "Unmute" } else { "Mute" };
+        let at = pos2(row.left() + 15.0, row.center().y);
+        if button(ui, &self.glass, name, at, 15.0, true, |p, c, col| {
+            draw::speaker(p, c, col, silent)
+        }) {
+            self.muted = !self.muted;
+            self.send_volume();
+        }
+        let mut percent = if self.muted { 0.0 } else { self.volume * 100.0 };
+        let track = Rect::from_min_max(
+            pos2(row.left() + 40.0, row.top()),
+            pos2(row.right() - 40.0, row.bottom()),
+        );
+        let slid = draw::slider(ui, &self.glass, "Volume", track, &mut percent);
+        let notches = draw::wheel(ui, row);
+        if notches != 0.0 {
+            percent = (percent + notches * WHEEL_PERCENT).clamp(0.0, 100.0);
+        }
+        if slid || notches != 0.0 {
+            self.volume = percent / 100.0;
+            self.muted = false;
+            self.send_volume();
+        }
+        ui.painter().text(
+            row.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            format!("{percent:.0}%"),
+            egui::FontId::proportional(12.0),
+            SOFT,
+        );
+    }
+
+    fn login_panel(&self, ui: &mut egui::Ui, waiting: bool) {
+        let area = ui.max_rect();
+        let card = Rect::from_center_size(area.center(), vec2(400.0, 230.0));
+        self.glass.draw(ui.painter(), card, Look::panel(34.0));
+        let hint = if waiting {
+            "Finish the login in your browser"
+        } else {
+            "Search songs and see your Liked Songs. Needs Premium"
+        };
+        let title = RichText::new("Log in to Spotify")
+            .font(lyrics_view::bold(25.0))
+            .color(Color32::WHITE);
+        let row = |y: f32| Rect::from_center_size(card.center() + vec2(0.0, y), vec2(370.0, 34.0));
+        ui.put(row(-60.0), egui::Label::new(title));
+        ui.put(
+            row(-22.0),
+            egui::Label::new(RichText::new(hint).color(SOFT)),
+        );
+        let name = if waiting {
+            "Open browser again"
+        } else {
+            "Log in"
+        };
+        let place = Rect::from_center_size(card.center() + vec2(0.0, 46.0), vec2(210.0, 44.0));
+        let green = Color32::from_rgb(24, 170, 78);
+        if draw::pill(
+            ui,
+            &self.glass,
+            name,
+            place,
+            Some(green),
+            self.broken.is_none(),
+        ) {
+            self.ask(Request::Login);
+        }
+    }
+
+    fn library_panel(&mut self, ui: &mut egui::Ui) {
+        let area = ui.max_rect();
+        let bar = Rect::from_min_size(area.min, vec2(area.width(), 40.0));
+        self.tabs(ui, Rect::from_min_size(bar.min, vec2(282.0, 40.0)));
+
+        let out = Rect::from_min_max(pos2(bar.right() - 78.0, bar.top()), bar.max);
+        if draw::pill(ui, &self.glass, "Log out", out, None, true) {
+            if let Some(p) = &self.player {
+                p.disconnect();
+            }
+            self.connected = false;
+            self.device = None;
+            self.playing = None;
+            self.waiting = None;
+            self.open = None;
+            self.ask(Request::Logout);
+        }
+        let level = Rect::from_min_max(
+            pos2(bar.left() + 292.0, bar.top()),
+            pos2(out.left() - 10.0, bar.bottom()),
+        );
+        self.glass_slider(ui, level);
+
+        let mut top = bar.bottom() + 12.0;
+        if self.tab == Tab::Search {
+            self.search_box(
+                ui,
+                Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), 42.0)),
+            );
+            top += 54.0;
+        }
+        let panel = Rect::from_min_max(pos2(area.left(), top), area.max);
+        self.glass.draw(ui.painter(), panel, Look::panel(28.0));
+        if self.tab == Tab::Lyrics {
+            self.lyrics_panel(ui, panel.shrink2(vec2(14.0, 6.0)), 24.0);
+            return;
+        }
+        let inside = egui::UiBuilder::new().max_rect(panel.shrink2(vec2(10.0, 10.0)));
+        ui.scope_builder(inside, |ui| match (self.tab, self.open.clone()) {
+            (Tab::Search, _) if self.query.is_empty() => note(ui, "Type to search"),
+            (Tab::Search, _) => self.song_list(ui, &Source::Search(self.query.clone()), None, None),
+            (_, Some(set)) => self.set_page(ui, &set),
+            (Tab::Library, None) => self.library(ui),
+            _ => self.home(ui),
+        });
+    }
+
+    /// One glass bar. A brighter drop of glass slides to the chosen tab.
+    fn tabs(&mut self, ui: &mut egui::Ui, bar: Rect) {
+        self.glass.draw(ui.painter(), bar, Look::panel(1000.0));
+        let names = [
+            (Tab::Home, "Home"),
+            (Tab::Search, "Search"),
+            (Tab::Library, "Library"),
+            (Tab::Lyrics, "Lyrics"),
+        ];
+        let inner = bar.shrink(4.0);
+        let step = inner.width() / names.len() as f32;
+        let place = |i: f32| {
+            Rect::from_min_size(inner.min + vec2(step * i, 0.0), vec2(step, inner.height()))
+        };
+        let chosen = names.iter().position(|(t, _)| *t == self.tab).unwrap_or(0) as f32;
+        let id = ui.scope_id().with("tab drop");
+        let at = ui.ctx().animate_value_with_time(id, chosen, 0.22);
+        // The drop gets longer and flatter while it moves.
+        let moving = (at - chosen).abs().min(1.0) * (1.0 - (at - chosen).abs().min(1.0)) * 4.0;
+        let drop = place(at).expand2(vec2(7.0 * moving, -1.5 * moving));
+        self.glass.draw(ui.painter(), drop, Look::control(0.5));
+        for (i, (tab, name)) in names.into_iter().enumerate() {
+            let rect = place(i as f32);
+            let response = ui.interact(rect, ui.scope_id().with(name), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+            let bright = self.tab == tab || response.hovered() || response.has_focus();
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                name,
+                lyrics_view::bold(13.0),
+                if bright { Color32::WHITE } else { SOFT },
+            );
+            if response.clicked() {
+                if tab == Tab::Home && self.tab != tab {
+                    // Songs played since then belong on Home too.
+                    self.shared.lock().unwrap().lists.remove(&Source::Recent);
+                }
+                self.tab = tab;
+                self.open = None;
+            }
+        }
+    }
+
+    /// Like the slider in iOS 27: from more clear to more tinted.
+    fn glass_slider(&mut self, ui: &mut egui::Ui, place: Rect) {
+        self.glass.draw(ui.painter(), place, Look::panel(1000.0));
+        let icon = pos2(place.left() + 18.0, place.center().y);
+        draw::drop(ui.painter(), icon, SOFT, self.glass.level);
+        let track = Rect::from_min_max(
+            pos2(place.left() + 30.0, place.top() + 5.0),
+            pos2(place.right() - 12.0, place.bottom() - 5.0),
+        );
+        let mut percent = self.glass.level * 100.0;
+        if draw::slider(
+            ui,
+            &self.glass,
+            "Glass: clear to tinted",
+            track,
+            &mut percent,
+        ) {
+            self.glass.level = percent / 100.0;
+        }
+    }
+
+    fn search_box(&mut self, ui: &mut egui::Ui, place: Rect) {
+        self.glass.draw(ui.painter(), place, Look::panel(1000.0));
+        draw::lens(
+            ui.painter(),
+            pos2(place.left() + 22.0, place.center().y),
+            SOFT,
+        );
+        let edit = egui::TextEdit::singleline(&mut self.typed)
+            .hint_text("Song or artist")
+            .font(egui::FontId::proportional(16.0))
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(f32::INFINITY);
+        let text = Rect::from_min_max(
+            pos2(place.left() + 40.0, place.top() + 8.0),
+            pos2(place.right() - 18.0, place.bottom() - 8.0),
+        );
+        let response = ui.put(text, edit);
+        if response.changed() {
+            self.typed_at = Some(Instant::now());
+        }
+        let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if let Some(at) = self.typed_at {
+            let left = TYPING_PAUSE.saturating_sub(at.elapsed());
+            if entered || left.is_zero() {
+                self.typed_at = None;
+                self.query = self.typed.trim().to_string();
+            } else {
+                ui.ctx().request_repaint_after(left);
+            }
+        }
+    }
+}
+
+impl eframe::App for Launcher {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.images.receive(ctx);
+        self.read_player();
+        let (login, token) = {
+            let mut shared = self.shared.lock().unwrap();
+            (shared.login, shared.player_token.take())
+        };
+        if let Some(player) = &self.player {
+            if login == Login::In && self.page_loaded && !self.connected {
+                self.connected = true;
+                player.connect(if self.muted { 0.0 } else { self.volume });
+            }
+            if login == Login::Out && self.connected {
+                self.connected = false;
+                self.device = None;
+                self.playing = None;
+                player.disconnect();
+            }
+            if let Some(token) = token {
+                player.give_token(&token);
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.keys(&ui.ctx().clone());
+        let full = ui.max_rect();
+        if self.full_screen {
+            self.full_screen_view(ui, full);
+            return;
+        }
+        let mut inner = full.shrink(16.0);
+        inner.min.y = full.top() + BAR;
+        let left = Rect::from_min_size(inner.min, vec2(COVER, inner.height()));
+        let mut area = Rect::from_min_max(pos2(left.right() + 24.0, inner.top()), inner.max);
+        self.scene(ui, full, left);
+        self.window_bar(ui, full);
+        self.player_controls(ui, left);
+
+        let (login, error) = {
+            let shared = self.shared.lock().unwrap();
+            (shared.login, shared.error.clone())
+        };
+        if let Some(message) = self.broken.clone().or(error) {
+            let line = Rect::from_min_max(pos2(area.left(), area.bottom() - 32.0), area.max);
+            area.max.y -= 42.0;
+            let red = Color32::from_rgb(120, 24, 24);
+            if draw::pill(ui, &self.glass, &message, line, Some(red), true) {
+                self.shared.lock().unwrap().error = None;
+            }
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| match login {
+            Login::In => self.library_panel(ui),
+            other => self.login_panel(ui, other == Login::Waiting),
+        });
+        self.glass.window_rim(ui.painter());
+    }
+
+    fn on_exit(&mut self) {
+        save_setting("volume", self.volume);
+        save_setting("glass", self.glass.level);
+    }
+}
+
+/// A window without the Windows bar has square corners, unless we ask for round ones.
+fn round_corners(cc: &eframe::CreationContext<'_>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(window) = handle.as_raw() {
+        let round = DWMWCP_ROUND;
+        // Windows 10 does not know this. Corners stay square there.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                HWND(window.hwnd.get() as _),
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const round).cast(),
+                size_of_val(&round) as u32,
+            )
+        };
+    }
+}
+
+/// Settings are small files with one number from 0 to 1.
+fn setting_file(name: &str) -> std::path::PathBuf {
+    auth::data_dir().join(format!("{name}.txt"))
+}
+
+fn save_setting(name: &str, value: f32) {
+    if std::fs::create_dir_all(auth::data_dir()).is_ok() {
+        let _ = std::fs::write(setting_file(name), value.to_string());
+    }
+}
+
+fn load_setting(name: &str, default: f32) -> f32 {
+    std::fs::read_to_string(setting_file(name))
+        .ok()
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(default)
+}
+
+/// Songs to send to Spotify, so Next and Previous follow the list.
+fn queue_around(songs: &[Song], picked: usize) -> (Vec<String>, usize) {
+    let start = picked.saturating_sub(20);
+    let end = (picked + 80).min(songs.len());
+    let playable = |s: &&Song| s.playable;
+    // One blocked song would make Spotify refuse the whole list.
+    let position = songs[start..picked].iter().filter(playable).count();
+    let uris = songs[start..end].iter().filter(playable);
+    (uris.map(|s| s.uri.clone()).collect(), position)
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(text).size(14.0).color(SOFT));
+}
+
+fn song_row(ui: &mut egui::Ui, song: &Song, now: bool, image: Option<egui::TextureId>) -> bool {
+    let sense = if song.playable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, ROW), sense);
+    let name = format!("{}, {}", song.title, song.artist);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, song.playable, &name));
+    if song.playable && (response.hovered() || response.has_focus()) {
+        ui.painter()
+            .rect_filled(rect, 16.0, Color32::from_white_alpha(26));
+    }
+    let cover = Rect::from_min_size(rect.min + vec2(6.0, 6.0), Vec2::splat(ROW - 12.0));
+    match image {
+        Some(id) => egui::Image::new((id, cover.size()))
+            .corner_radius(9)
+            .paint_at(ui, cover),
+        None => {
+            ui.painter()
+                .rect_filled(cover, 9.0, Color32::from_white_alpha(14));
+        }
+    }
+    let color = match (song.playable, now) {
+        (false, _) => Color32::from_white_alpha(90),
+        (_, true) => GREEN,
+        _ => Color32::WHITE,
+    };
+    let left = cover.right() + 12.0;
+    let right = rect.right() - 54.0;
+    one_line(
+        ui,
+        &song.title,
+        15.0,
+        color,
+        pos2(left, rect.top() + 8.0),
+        right - left,
+    );
+    one_line(
+        ui,
+        &song.artist,
+        12.0,
+        SOFT,
+        pos2(left, rect.top() + 28.0),
+        right - left,
+    );
+    ui.painter().text(
+        pos2(rect.right() - 10.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        clock(song.length),
+        egui::FontId::proportional(12.0),
+        SOFT,
+    );
+    if song.playable {
+        return response.clicked();
+    }
+    response.on_hover_text("Not available on Spotify in your country");
+    false
+}
+
+fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, at: egui::Pos2, width: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(at, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_keeps_the_picked_song() {
+        let songs: Vec<_> = (0..200)
+            .map(|i| Song {
+                uri: i.to_string(),
+                title: String::new(),
+                artist: String::new(),
+                length: Duration::ZERO,
+                thumb: None,
+                playable: i != 3,
+                cover: None,
+            })
+            .collect();
+        for picked in [0, 5, 50, 199] {
+            let (uris, position) = queue_around(&songs, picked);
+            assert_eq!(uris[position], picked.to_string());
+            assert!(uris.len() <= 100);
+        }
+    }
+}

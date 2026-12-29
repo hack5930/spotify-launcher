@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spotify Launcher player</title>
+<script>
+let player, tokenWaiter;
+const post = (type, value) => window.ipc.postMessage(JSON.stringify({ type, value }));
+
+window.onSpotifyWebPlaybackSDKReady = () => post("loaded");
+
+function connectPlayer(volume) {
+  if (player) return;
+  player = new Spotify.Player({
+    name: "Spotify Launcher",
+    volume,
+    enableMediaSession: true,
+    getOAuthToken: (cb) => { tokenWaiter = cb; post("token"); },
+  });
+  player.addListener("ready", ({ device_id }) => post("ready", device_id));
+  player.addListener("not_ready", () => post("not_ready"));
+  player.addListener("player_state_changed", (s) => {
+    const t = s && s.track_window.current_track;
+    post("state", t ? {
+      uri: t.uri,
+      linked: t.linked_from && t.linked_from.uri,
+      title: t.name,
+      artist: t.artists.map((a) => a.name).join(", "),
+      firstArtist: t.artists[0] ? t.artists[0].name : "",
+      images: t.album.images,
+      paused: s.paused,
+      position: s.position,
+      duration: s.duration,
+    } : null);
+  });
+  for (const kind of ["initialization_error", "authentication_error", "account_error", "playback_error"])
+    player.addListener(kind, ({ message }) => post("error", kind.replace("_", " ") + ": " + message));
+  player.addListener("autoplay_failed", () => post("error", "autoplay blocked. Press play"));
+  player.connect().then((ok) => ok || post("error", "player could not connect"));
+}
+
+function giveToken(token) {
+  const cb = tokenWaiter;
+  tokenWaiter = null;
+  if (cb) cb(token);
+}
+
+function disconnectPlayer() {
+  if (player) player.disconnect();
+  player = null;
+}
+</script>
+<script src="https://sdk.scdn.co/spotify-player.js"
+  onerror="post('error', 'could not load the Spotify player. Check the internet')"></script>
