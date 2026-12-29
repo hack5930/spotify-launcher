@@ -19,6 +19,8 @@ const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 /// `streaming` and the two `user-read` scopes are required by the web player.
 const SCOPES: &str = "streaming user-read-email user-read-private user-library-read user-modify-playback-state \
      playlist-read-private playlist-read-collaborative user-read-recently-played user-top-read";
+/// Needed to add songs to Liked Songs. Logins from before the heart button lack it.
+const SAVE_SCOPE: &str = "user-library-modify";
 
 pub struct Pending {
     verifier: String,
@@ -30,6 +32,8 @@ pub struct Token {
     expires: Instant,
     /// Has every permission in `SCOPES`.
     pub complete: bool,
+    /// May add and remove Liked Songs.
+    pub can_save: bool,
 }
 
 impl Token {
@@ -57,7 +61,7 @@ pub fn begin() -> (String, Pending) {
         .append_pair("code_challenge_method", "S256")
         .append_pair("code_challenge", &challenge(&pending.verifier))
         .append_pair("state", &pending.state)
-        .append_pair("scope", SCOPES)
+        .append_pair("scope", &format!("{SCOPES} {SAVE_SCOPE}"))
         .finish();
     (
         format!("https://accounts.spotify.com/authorize?{query}"),
@@ -126,15 +130,17 @@ fn request(agent: &ureq::Agent, form: &[(&str, &str)]) -> Result<Token, Failure>
         save(refresh).map_err(|e| Failure::Other(format!("Could not save login: {e}")))?;
     }
     let seconds = body["expires_in"].as_u64().unwrap_or(3600);
+    let granted = body["scope"].as_str().unwrap_or("");
     Ok(Token {
         access: access.into(),
         expires: Instant::now() + Duration::from_secs(seconds),
-        complete: has_all(body["scope"].as_str().unwrap_or("")),
+        complete: has_all(SCOPES, granted),
+        can_save: has_all(SAVE_SCOPE, granted),
     })
 }
 
-fn has_all(granted: &str) -> bool {
-    SCOPES
+fn has_all(scopes: &str, granted: &str) -> bool {
+    scopes
         .split_whitespace()
         .all(|wanted| granted.split_whitespace().any(|g| g == wanted))
 }
@@ -220,8 +226,9 @@ mod tests {
 
     #[test]
     fn notices_an_old_login() {
-        assert!(has_all(SCOPES));
-        assert!(!has_all("streaming user-library-read"));
+        assert!(has_all(SCOPES, SCOPES));
+        assert!(!has_all(SCOPES, "streaming user-library-read"));
+        assert!(!has_all(SAVE_SCOPE, SCOPES));
     }
 
     #[test]

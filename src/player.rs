@@ -38,6 +38,12 @@ impl Playing {
         self.read_at = Instant::now();
     }
 
+    /// The song as it is kept in Liked Songs. None for what cannot be there, such as ads.
+    pub fn library_uri(&self) -> Option<&str> {
+        let uri = self.linked.as_deref().unwrap_or(&self.uri);
+        uri.starts_with("spotify:track:").then_some(uri)
+    }
+
     pub fn is(&self, uri: &str) -> bool {
         self.uri == uri || self.linked.as_deref() == Some(uri)
     }
@@ -174,6 +180,7 @@ mod tests {
             panic!("not a state")
         };
         assert!(p.is("spotify:track:a") && p.is("spotify:track:b") && !p.is("spotify:track:c"));
+        assert_eq!(p.library_uri(), Some("spotify:track:a"));
         assert_eq!(p.position(), Duration::from_millis(1500));
         assert_eq!(p.cover.as_deref(), Some("big"));
         assert!(matches!(

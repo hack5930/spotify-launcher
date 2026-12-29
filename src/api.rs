@@ -149,6 +149,10 @@ pub struct Shared {
     pub profile: ProfilePage,
     /// The saved login is from before Home and playlists. Those need a new one.
     pub old_login: bool,
+    /// The saved login is from before the heart button, so it may not change Liked Songs.
+    pub cannot_save: bool,
+    /// Whether songs are in Liked Songs. `None` while Spotify has not told yet.
+    pub saved: HashMap<String, Option<bool>>,
     pub error: Option<String>,
     /// A token the web player asked for.
     pub player_token: Option<String>,
@@ -162,7 +166,17 @@ pub enum Request {
     MoreSongs(Source),
     MoreSets(Kind),
     Profile,
-    Play { device: String, what: Play },
+    /// Is this song in Liked Songs?
+    CheckSaved(String),
+    /// Add a song to Liked Songs, or remove it.
+    Save {
+        uri: String,
+        on: bool,
+    },
+    Play {
+        device: String,
+        what: Play,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -278,6 +292,11 @@ impl Worker {
                 Request::MoreSongs(source) => self.more_songs(&source),
                 Request::MoreSets(kind) => self.more_sets(kind),
                 Request::Profile => self.profile(),
+                Request::CheckSaved(uri) => {
+                    self.check_saved(&uri);
+                    Ok(())
+                }
+                Request::Save { uri, on } => self.save(&uri, on),
                 Request::Play { device, what } => self.play(&device, &what),
             };
             if let Err(message) = result {
@@ -304,6 +323,7 @@ impl Worker {
                 *shared = Shared {
                     login: Login::In,
                     old_login: !token.complete,
+                    cannot_save: !token.can_save,
                     ..Default::default()
                 };
                 self.token = Some(token);
@@ -334,7 +354,10 @@ impl Worker {
         let saved = auth::load().ok_or("Log in first")?;
         match auth::refresh(&self.agent, &saved) {
             Ok(token) => {
-                self.shared.lock().unwrap().old_login = !token.complete;
+                let mut shared = self.shared.lock().unwrap();
+                shared.old_login = !token.complete;
+                shared.cannot_save = !token.can_save;
+                drop(shared);
                 Ok(self.token.insert(token).access.clone())
             }
             Err(Failure::Other(message)) => Err(message),
@@ -471,6 +494,56 @@ impl Worker {
         Ok(())
     }
 
+    /// Problems stay quiet: the heart is then just empty, and adding a song twice does no harm.
+    fn check_saved(&mut self, uri: &str) {
+        let Ok(answer) = self.get(&library_url("/contains", uri)) else {
+            return;
+        };
+        // A click on the heart meanwhile counts more than this answer.
+        if let Some(state @ None) = self.shared.lock().unwrap().saved.get_mut(uri) {
+            *state = answer[0].as_bool();
+        }
+    }
+
+    fn save(&mut self, uri: &str, on: bool) -> Result<(), String> {
+        let result = self.send_save(uri, on);
+        let mut shared = self.shared.lock().unwrap();
+        if result.is_err() {
+            // The heart changed at once on the click. Take that back.
+            if let Some(state) = shared.saved.get_mut(uri) {
+                *state = Some(!on);
+            }
+            return result;
+        }
+        // Load Liked Songs again when it is shown next.
+        shared.lists.remove(&Source::Liked);
+        if let Some(count) = shared.profile.data.as_mut().and_then(|p| p.liked.as_mut()) {
+            *count = if on {
+                *count + 1
+            } else {
+                count.saturating_sub(1)
+            };
+        }
+        Ok(())
+    }
+
+    fn send_save(&mut self, uri: &str, on: bool) -> Result<(), String> {
+        let url = library_url("", uri);
+        let auth = format!("Bearer {}", self.token()?);
+        let answer = if on {
+            let request = self.agent.put(&url).header("Authorization", auth);
+            request.send_empty()
+        } else {
+            let request = self.agent.delete(&url).header("Authorization", auth);
+            request.call()
+        };
+        let mut answer = answer.map_err(offline)?;
+        if answer.status().is_success() {
+            return Ok(());
+        }
+        Err(self.explain(&mut answer))
+    }
+
     fn play(&mut self, device: &str, what: &Play) -> Result<(), String> {
         let url = format!("{API}/me/player/play?device_id={device}");
         let body = what.body();
@@ -514,6 +587,13 @@ fn problem(status: u16, wait: Option<&str>, message: Option<&str>) -> String {
             message.unwrap_or("no details")
         ),
     }
+}
+
+fn library_url(path: &str, uri: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("uris", uri)
+        .finish();
+    format!("{API}/me/library{path}?{query}")
 }
 
 fn songs_url(source: &Source, start: usize) -> String {
@@ -724,6 +804,14 @@ mod tests {
     }
 
     #[test]
+    fn library_urls() {
+        assert_eq!(
+            library_url("/contains", "spotify:track:a"),
+            "https://api.spotify.com/v1/me/library/contains?uris=spotify%3Atrack%3Aa"
+        );
+    }
+
+    #[test]
     fn picks_a_fitting_image() {
         let images = &track("a")["album"]["images"];
         assert_eq!(image_url(images, 100).as_deref(), Some("mid"));
@@ -749,5 +837,11 @@ mod tests {
             .unwrap();
         assert_eq!(answer.status().as_u16(), 401);
         assert!(answer.body_mut().read_json::<Value>().unwrap()["error"].is_object());
+
+        let url = library_url("", "spotify:track:7a3LWj5xSFhFRYmztS8wgK");
+        let put = agent().put(&url).header("Authorization", "Bearer x");
+        assert_eq!(put.send_empty().unwrap().status().as_u16(), 401);
+        let delete = agent().delete(&url).header("Authorization", "Bearer x");
+        assert_eq!(delete.call().unwrap().status().as_u16(), 401);
     }
 }

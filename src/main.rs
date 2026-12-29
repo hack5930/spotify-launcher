@@ -200,7 +200,18 @@ impl Launcher {
                     }
                 }
                 Event::NotReady => self.device = None,
-                Event::State(playing) => self.playing = playing,
+                Event::State(playing) => {
+                    let uri = |p: &Option<Playing>| {
+                        let p = p.as_ref()?;
+                        p.library_uri().map(str::to_owned)
+                    };
+                    let (old, new) = (uri(&self.playing), uri(&playing));
+                    if let Some(new) = new.filter(|new| old.as_ref() != Some(new)) {
+                        // Ask again for every new song. It may have changed on the phone.
+                        self.shared.lock().unwrap().saved.remove(&new);
+                    }
+                    self.playing = playing;
+                }
                 Event::Error(message) => {
                     self.shared.lock().unwrap().error = Some(format!("Player: {message}"));
                 }
@@ -286,6 +297,7 @@ impl Launcher {
         let resize = button(ui, glass, name, corner, 16.0, true, |p, c, col| {
             draw::full_screen(p, c, col, inward)
         });
+        self.heart_button(ui, pos2(line(0.0, 0.0).left() + 15.0, middle.y));
         if let Some(player) = &self.player {
             if back {
                 player.previous();
@@ -301,6 +313,44 @@ impl Launcher {
             self.set_full_screen(ui.ctx(), !self.full_screen);
         }
         self.volume_row(ui, line(172.0, 30.0));
+    }
+
+    /// Adds the current song to Liked Songs, or removes it. Also for songs Spotify picked itself.
+    fn heart_button(&self, ui: &mut egui::Ui, center: egui::Pos2) {
+        let uri = self.playing.as_ref().and_then(|p| p.library_uri());
+        let (saved, cannot_save) = {
+            let mut shared = self.shared.lock().unwrap();
+            let saved = uri.and_then(|uri| {
+                *shared.saved.entry(uri.into()).or_insert_with(|| {
+                    self.ask(Request::CheckSaved(uri.into()));
+                    None
+                })
+            });
+            (saved == Some(true), shared.cannot_save)
+        };
+        let name = match (cannot_save, saved) {
+            (true, _) => "Log in again to change Liked Songs",
+            (_, true) => "Remove from Liked Songs",
+            _ => "Add to Liked Songs",
+        };
+        let on = uri.is_some();
+        let clicked = button(ui, &self.glass, name, center, 16.0, on, |p, c, color| {
+            draw::heart(p, c, if saved { GREEN } else { color }, saved)
+        });
+        let Some(uri) = uri.filter(|_| clicked) else {
+            return;
+        };
+        if cannot_save {
+            self.ask(Request::Login);
+            return;
+        }
+        // Shown at once. Taken back if Spotify refuses.
+        let mut shared = self.shared.lock().unwrap();
+        shared.saved.insert(uri.into(), Some(!saved));
+        self.ask(Request::Save {
+            uri: uri.into(),
+            on: !saved,
+        });
     }
 
     /// Replaces the bar of Windows: move the window, minimize, full screen, close.

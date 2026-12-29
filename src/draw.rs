@@ -239,6 +239,35 @@ pub fn heart_cover(p: &egui::Painter, rect: Rect, radius: f32) {
     ));
 }
 
+/// Heart for Liked Songs: an outline, or filled when the song is in there.
+pub fn heart(p: &egui::Painter, c: Pos2, color: Color32, full: bool) {
+    // Points close to the two tips would make the outline draw spikes there.
+    let points: Vec<_> = (0..40)
+        .filter(|i| i % 20 == 0 || (4..=16).contains(&(i % 20)))
+        .map(|i| {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            let x = 16.0 * a.sin().powi(3);
+            let y =
+                13.0 * a.cos() - 5.0 * (2.0 * a).cos() - 2.0 * (3.0 * a).cos() - (4.0 * a).cos();
+            c + vec2(x, -y - 1.5) * 0.46
+        })
+        .collect();
+    if full {
+        // Triangles from the middle, because a heart is not convex.
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(c, color);
+        for point in &points {
+            mesh.colored_vertex(*point, color);
+        }
+        let count = points.len() as u32;
+        for i in 0..count {
+            mesh.add_triangle(0, i + 1, (i + 1) % count + 1);
+        }
+        p.add(mesh);
+    }
+    p.add(egui::Shape::closed_line(points, Stroke::new(1.6, color)));
+}
+
 /// Magnifying glass.
 pub fn lens(p: &egui::Painter, c: Pos2, color: Color32) {
     let stroke = Stroke::new(1.8, color);
