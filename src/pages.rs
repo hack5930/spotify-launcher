@@ -481,7 +481,7 @@ impl Launcher {
                     let image = song.thumb.as_deref().or(cover);
                     let image = image.and_then(|url| self.images.get(url));
                     if song_row(ui, song, now, image.map(|(id, _)| id)) {
-                        picked = Some(from_song(&list.songs, i, whole));
+                        picked = Some(from_song(source, &list.songs, i, whole));
                     }
                 }
             });
@@ -525,7 +525,15 @@ impl Launcher {
     }
 }
 
-fn from_song(songs: &[Song], picked: usize, whole: Option<&str>) -> Play {
+fn from_song(source: &Source, songs: &[Song], picked: usize, whole: Option<&str>) -> Play {
+    // Only the song itself, as in the Spotify app. After it, Spotify goes on with similar songs.
+    // The other results are often just copies of the same song.
+    if matches!(source, Source::Search(_)) {
+        return Play::Songs {
+            uris: vec![songs[picked].uri.clone()],
+            position: 0,
+        };
+    }
     match whole {
         Some(uri) => Play::Whole {
             uri: uri.into(),
@@ -605,6 +613,26 @@ mod tests {
         assert_eq!(greeting(5), "Good morning");
         assert_eq!(greeting(12), "Good afternoon");
         assert_eq!(greeting(2), "Good evening");
+    }
+
+    #[test]
+    fn search_plays_only_the_picked_song() {
+        let songs = ["a", "b", "c"].map(|uri| Song {
+            uri: uri.into(),
+            title: String::new(),
+            artist: String::new(),
+            length: std::time::Duration::ZERO,
+            thumb: None,
+            playable: true,
+            cover: None,
+        });
+        let play = |source| from_song(&source, &songs, 1, None);
+        let expect = |uris: &[&str], position| Play::Songs {
+            uris: uris.iter().map(|u| u.to_string()).collect(),
+            position,
+        };
+        assert_eq!(play(Source::Search("x".into())), expect(&["b"], 0));
+        assert_eq!(play(Source::Liked), expect(&["a", "b", "c"], 1));
     }
 
     #[test]
