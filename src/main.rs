@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use api::{Login, Play, Request, Set, Shared, Song, Source};
 use draw::{GREEN, button, clock};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Vec2, pos2, vec2};
+use eframe::{egui_wgpu, wgpu};
 use glass::{Glass, Look};
 use images::Images;
 use lyrics::{Library, Wanted};
@@ -54,6 +55,7 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_resizable(false)
             .with_maximize_button(false),
+        wgpu_options: graphics(),
         ..Default::default()
     };
     eframe::run_native(
@@ -61,6 +63,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(Launcher::new(cc)))),
     )
+}
+
+/// Shows frames through the Windows compositor (DirectX 12 with DirectComposition).
+/// The default, Vulkan, made the window flicker when the mouse moved over it.
+fn graphics() -> egui_wgpu::WgpuConfiguration {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    let wanted = &mut setup.instance_descriptor;
+    wanted.backends = wgpu::Backends::DX12;
+    wanted.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
