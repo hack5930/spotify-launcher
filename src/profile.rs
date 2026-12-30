@@ -224,7 +224,7 @@ impl Launcher {
                 picture.width() / 2.0,
             );
             card_text(ui, rect, &artist.name, &format!("Number {}", i + 1), false);
-            clicked
+            clicked.clicked()
         });
         if let Some(i) = picked {
             self.typed = artists[i].name.clone();

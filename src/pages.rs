@@ -10,6 +10,7 @@ use crate::api::{Kind, Play, Request, Set, Shared, Song, Source};
 use crate::draw::{self, GREEN};
 use crate::glass::Look;
 use crate::lyrics_view::bold;
+use crate::manage::{Dialog, Do, Here};
 
 pub const GAP: f32 = 12.0;
 /// Text below the cover of a card.
@@ -37,6 +38,8 @@ pub fn liked_songs() -> Set {
         title: "Liked Songs".into(),
         about: "Playlist • You".into(),
         cover: None,
+        owned: false,
+        editable: false,
     }
 }
 
@@ -59,7 +62,7 @@ impl Launcher {
         }
     }
 
-    fn need_sets(&self, shared: &mut Shared, kind: Kind) {
+    pub fn need_sets(&self, shared: &mut Shared, kind: Kind) {
         let shelf = shared.shelves.entry(kind).or_default();
         if shelf.can_load() {
             shelf.loading = true;
@@ -166,6 +169,7 @@ impl Launcher {
                     at,
                     rect.right() - at.x - 8.0,
                 );
+                self.set_menu(shared, &response, None, set);
                 if response.clicked() {
                     action = Some(Action::Open(set.clone()));
                 }
@@ -190,10 +194,11 @@ impl Launcher {
             let song = &list.songs[i];
             let now = this.playing.as_ref().is_some_and(|p| p.is(&song.uri));
             let label = format!("Play {}, {}", song.title, song.artist);
-            let clicked = card_base(ui, rect, (title, i), &label);
+            let response = card_base(ui, rect, (title, i), &label);
+            this.song_menu(shared, &response, None, (&song.kept, &song.title), None);
             this.cover(ui, card_cover(rect), song.cover.as_deref(), 12.0);
             card_text(ui, rect, &song.title, &song.artist, now);
-            clicked
+            response.clicked()
         })?;
         let (uris, position) = queue_around(&list.songs, picked);
         Some(Action::Play(Play::Songs { uris, position }))
@@ -211,7 +216,7 @@ impl Launcher {
             return None;
         }
         let picked = self.shelf(ui, title, sets.len(), |this, ui, rect, i| {
-            this.set_card(ui, rect, &sets[i], (title, i))
+            this.set_card(ui, shared, rect, &sets[i], (title, i))
         })?;
         Some(Action::Open(sets[picked].clone()))
     }
@@ -302,6 +307,16 @@ impl Launcher {
                 self.filter = filter;
             }
         }
+        if !shared.cannot_edit {
+            let place =
+                Rect::from_min_size(pos2(bar.right() - 128.0, bar.top()), vec2(120.0, 30.0));
+            if draw::pill(ui, &self.glass, "New playlist", place, None, true) {
+                self.todo.push(Do::Ask(Dialog::New {
+                    name: String::new(),
+                    song: None,
+                }));
+            }
+        }
         ui.add_space(GAP);
         if shared.old_login && self.filter != Filter::Albums {
             keep(&mut action, self.login_note(ui));
@@ -340,7 +355,7 @@ impl Launcher {
                         let Some(set) = sets.get(i) else { break };
                         let x = line.left() + column as f32 * (size.x + GAP);
                         let rect = Rect::from_min_size(pos2(x, line.top()), size);
-                        if self.set_card(ui, rect, set, ("library", i)) {
+                        if self.set_card(ui, &shared, rect, set, ("library", i)) {
                             action = Some(Action::Open(set.clone()));
                         }
                     }
@@ -398,7 +413,23 @@ impl Launcher {
         let cover = Rect::from_min_size(head.min + vec2(46.0, 2.0), Vec2::splat(80.0));
         self.set_cover(ui, cover, set, 14.0);
         let left = cover.right() + 14.0;
-        let room = head.right() - 70.0 - left;
+        let room = head.right() - 106.0 - left;
+        // It may have a new name since it was opened.
+        let holder = self.shared.clone();
+        let mut fresh = set.clone();
+        {
+            let shared = holder.lock().unwrap();
+            if let Some(found) = shared.playlists().find(|s| s.source == set.source) {
+                fresh = found.clone();
+            }
+            if set.uri.is_some() {
+                let at = pos2(head.right() - 76.0, head.center().y);
+                let id = ui.scope_id().with("set dots");
+                let dots = draw::dots(ui, id, at, "More", false);
+                self.set_menu(&shared, &dots, Some(&dots), &fresh);
+            }
+        }
+        let set = &fresh;
         title(ui, &set.title, 20.0, pos2(left, head.top() + 16.0), room);
         one_line(
             ui,
@@ -455,7 +486,13 @@ impl Launcher {
     ) {
         let holder = self.shared.clone();
         let mut shared = holder.lock().unwrap();
-        let list = shared.lists.entry(source.clone()).or_default();
+        shared.lists.entry(source.clone()).or_default();
+        let view = &*shared;
+        let list = &view.lists[source];
+        let editable = view
+            .playlists()
+            .any(|s| s.source == *source && s.editable && !view.cannot_edit);
+        let mut retry = false;
         let count = list.songs.len();
         let extra = usize::from(!list.done);
         let mut picked: Option<Play> = None;
@@ -469,9 +506,7 @@ impl Launcher {
                 for i in rows {
                     let Some(song) = list.songs.get(i) else {
                         if list.failed {
-                            if ui.button("Try again").clicked() {
-                                list.failed = false;
-                            }
+                            retry |= ui.button("Try again").clicked();
                         } else {
                             note(ui, "Loading...");
                         }
@@ -480,13 +515,28 @@ impl Launcher {
                     let now = self.playing.as_ref().is_some_and(|p| p.is(&song.uri));
                     let image = song.thumb.as_deref().or(cover);
                     let image = image.and_then(|url| self.images.get(url));
-                    if song_row(ui, song, now, image.map(|(id, _)| id)) {
+                    let (play, row, dots) = song_row(ui, song, now, image.map(|(id, _)| id));
+                    if play {
                         picked = Some(from_song(source, &list.songs, i, whole));
                     }
+                    let here = match source {
+                        Source::Playlist(id) if editable => Some(Here {
+                            id,
+                            songs: &list.songs,
+                            at: i,
+                            busy: list.loading,
+                        }),
+                        _ => None,
+                    };
+                    let about = (song.kept.as_str(), song.title.as_str());
+                    self.song_menu(view, &row, Some(&dots), about, here);
                 }
             });
         if count == 0 && list.done {
             note(ui, "No songs here");
+        }
+        if retry && let Some(list) = shared.lists.get_mut(source) {
+            list.failed = false;
         }
         if near_end {
             self.need_songs(&mut shared, source);
@@ -497,11 +547,19 @@ impl Launcher {
         }
     }
 
-    fn set_card(&mut self, ui: &mut Ui, rect: Rect, set: &Set, id: (&str, usize)) -> bool {
-        let clicked = card_base(ui, rect, id, &format!("Open {}", set.title));
+    fn set_card(
+        &mut self,
+        ui: &mut Ui,
+        shared: &Shared,
+        rect: Rect,
+        set: &Set,
+        id: (&str, usize),
+    ) -> bool {
+        let response = card_base(ui, rect, id, &format!("Open {}", set.title));
         self.set_cover(ui, card_cover(rect), set, 12.0);
         card_text(ui, rect, &set.title, &set.about, false);
-        clicked
+        self.set_menu(shared, &response, None, set);
+        response.clicked()
     }
 
     fn set_cover(&mut self, ui: &Ui, rect: Rect, set: &Set, radius: f32) {
@@ -562,14 +620,14 @@ pub fn card_cover(card: Rect) -> Rect {
 }
 
 /// Click area and hover light of a card.
-pub fn card_base(ui: &mut Ui, rect: Rect, id: (&str, usize), label: &str) -> bool {
+pub fn card_base(ui: &mut Ui, rect: Rect, id: (&str, usize), label: &str) -> egui::Response {
     let response = ui.interact(rect, ui.scope_id().with(("card", id)), Sense::click());
     name(&response, label);
     if response.hovered() || response.has_focus() {
         ui.painter()
             .rect_filled(rect, 16.0, Color32::from_white_alpha(30));
     }
-    response.clicked()
+    response
 }
 
 pub fn card_text(ui: &Ui, rect: Rect, title: &str, about: &str, now: bool) {
@@ -625,6 +683,8 @@ mod tests {
             thumb: None,
             playable: true,
             cover: None,
+            kept: uri.into(),
+            place: 0,
         });
         let play = |source| from_song(&source, &songs, 1, None);
         let expect = |uris: &[&str], position| Play::Songs {

@@ -239,6 +239,33 @@ pub fn heart_cover(p: &egui::Painter, rect: Rect, radius: f32) {
     ));
 }
 
+/// Three dots that open a menu.
+pub fn dots(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    center: Pos2,
+    name: &str,
+    lit: bool,
+) -> egui::Response {
+    let response = ui.interact(
+        Rect::from_center_size(center, Vec2::splat(28.0)),
+        id,
+        Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let on = response.hovered() || response.has_focus();
+    if on {
+        ui.painter()
+            .circle_filled(center, 13.0, Color32::from_white_alpha(36));
+    }
+    let color = Color32::from_white_alpha(if on || lit { 235 } else { 90 });
+    for x in [-5.0, 0.0, 5.0] {
+        ui.painter()
+            .circle_filled(center + vec2(x, 0.0), 1.7, color);
+    }
+    response
+}
+
 /// Heart for Liked Songs: an outline, or filled when the song is in there.
 pub fn heart(p: &egui::Painter, c: Pos2, color: Color32, full: bool) {
     // Points close to the two tips would make the outline draw spikes there.

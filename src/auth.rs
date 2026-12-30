@@ -21,6 +21,8 @@ const SCOPES: &str = "streaming user-read-email user-read-private user-library-r
      playlist-read-private playlist-read-collaborative user-read-recently-played user-top-read";
 /// Needed to add songs to Liked Songs. Logins from before the heart button lack it.
 const SAVE_SCOPE: &str = "user-library-modify";
+/// Needed to change playlists. Logins from before the menus lack it.
+const EDIT_SCOPE: &str = "playlist-modify-public playlist-modify-private";
 
 pub struct Pending {
     verifier: String,
@@ -34,6 +36,8 @@ pub struct Token {
     pub complete: bool,
     /// May add and remove Liked Songs.
     pub can_save: bool,
+    /// May change playlists.
+    pub can_edit: bool,
 }
 
 impl Token {
@@ -61,7 +65,7 @@ pub fn begin() -> (String, Pending) {
         .append_pair("code_challenge_method", "S256")
         .append_pair("code_challenge", &challenge(&pending.verifier))
         .append_pair("state", &pending.state)
-        .append_pair("scope", &format!("{SCOPES} {SAVE_SCOPE}"))
+        .append_pair("scope", &format!("{SCOPES} {SAVE_SCOPE} {EDIT_SCOPE}"))
         .finish();
     (
         format!("https://accounts.spotify.com/authorize?{query}"),
@@ -136,6 +140,7 @@ fn request(agent: &ureq::Agent, form: &[(&str, &str)]) -> Result<Token, Failure>
         expires: Instant::now() + Duration::from_secs(seconds),
         complete: has_all(SCOPES, granted),
         can_save: has_all(SAVE_SCOPE, granted),
+        can_edit: has_all(EDIT_SCOPE, granted),
     })
 }
 
@@ -229,6 +234,7 @@ mod tests {
         assert!(has_all(SCOPES, SCOPES));
         assert!(!has_all(SCOPES, "streaming user-library-read"));
         assert!(!has_all(SAVE_SCOPE, SCOPES));
+        assert!(!has_all(EDIT_SCOPE, "playlist-modify-public"));
     }
 
     #[test]

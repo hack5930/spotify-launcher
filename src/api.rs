@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde_json::{Value, json};
@@ -30,6 +30,10 @@ pub struct Song {
     pub playable: bool,
     /// Bigger image, for cards.
     pub cover: Option<String>,
+    /// The song as it is kept in playlists and Liked Songs. Spotify can play another copy of it.
+    pub kept: String,
+    /// Place in its list at Spotify. Entries that cannot be shown count too.
+    pub place: usize,
 }
 
 /// Where a list of songs comes from.
@@ -61,6 +65,10 @@ pub struct Set {
     pub title: String,
     pub about: String,
     pub cover: Option<String>,
+    /// A playlist of the user.
+    pub owned: bool,
+    /// The user may change its songs.
+    pub editable: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +78,67 @@ pub struct Shelf {
     pub failed: bool,
     pub done: bool,
     next: usize,
+}
+
+/// A change to playlists or the library.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    Create {
+        name: String,
+        song: Option<String>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Delete(Set),
+    Add {
+        id: String,
+        title: String,
+        song: String,
+    },
+    Remove {
+        id: String,
+        song: String,
+    },
+    /// Move the song at one place in front of the song at another place.
+    Move {
+        id: String,
+        from: usize,
+        before: usize,
+    },
+}
+
+impl Edit {
+    /// Method, address and body of the call.
+    fn call(&self) -> (&'static str, String, Value) {
+        let items = |id: &str| format!("{API}/playlists/{id}/items");
+        match self {
+            Self::Create { name, .. } => (
+                "POST",
+                format!("{API}/me/playlists"),
+                json!({ "name": name, "public": false }),
+            ),
+            Self::Rename { id, name } => (
+                "PUT",
+                format!("{API}/playlists/{id}"),
+                json!({ "name": name }),
+            ),
+            Self::Delete(set) => {
+                let uri = set.uri.as_deref().unwrap_or("");
+                ("DELETE", library_url("", uri), Value::Null)
+            }
+            Self::Add { id, song, .. } => ("POST", items(id), json!({ "uris": [song] })),
+            Self::Remove { id, song } => {
+                ("DELETE", items(id), json!({ "items": [{ "uri": song }] }))
+            }
+            Self::Move { id, from, before } => (
+                "PUT",
+                items(id),
+                json!({ "range_start": from, "insert_before": before, "range_length": 1 }),
+            ),
+        }
+    }
 }
 
 impl Shelf {
@@ -151,11 +220,22 @@ pub struct Shared {
     pub old_login: bool,
     /// The saved login is from before the heart button, so it may not change Liked Songs.
     pub cannot_save: bool,
+    /// The same for playlists.
+    pub cannot_edit: bool,
     /// Whether songs are in Liked Songs. `None` while Spotify has not told yet.
     pub saved: HashMap<String, Option<bool>>,
     pub error: Option<String>,
+    /// Good news, and since when it shows.
+    pub notice: Option<(String, Instant)>,
     /// A token the web player asked for.
     pub player_token: Option<String>,
+}
+
+impl Shared {
+    pub fn playlists(&self) -> impl Iterator<Item = &Set> {
+        let shelf = self.shelves.get(&Kind::Playlists);
+        shelf.into_iter().flat_map(|s| &s.sets)
+    }
 }
 
 pub enum Request {
@@ -172,6 +252,13 @@ pub enum Request {
     Save {
         uri: String,
         on: bool,
+    },
+    Edit(Edit),
+    /// Play this song after the current one.
+    Queue {
+        device: String,
+        uri: String,
+        title: String,
     },
     Play {
         device: String,
@@ -245,6 +332,7 @@ pub fn start(ctx: egui::Context) -> (Arc<Mutex<Shared>>, Sender<Request>) {
         ctx,
         token: None,
         pending: None,
+        me: None,
     };
     std::thread::spawn(move || worker.run(&rx));
     (shared, tx)
@@ -256,6 +344,8 @@ struct Worker {
     ctx: egui::Context,
     token: Option<Token>,
     pending: Option<Pending>,
+    /// Spotify ID of the user.
+    me: Option<String>,
 }
 
 impl Worker {
@@ -297,6 +387,8 @@ impl Worker {
                     Ok(())
                 }
                 Request::Save { uri, on } => self.save(&uri, on),
+                Request::Edit(edit) => self.edit(&edit),
+                Request::Queue { device, uri, title } => self.queue(&device, &uri, &title),
                 Request::Play { device, what } => self.play(&device, &what),
             };
             if let Err(message) = result {
@@ -324,9 +416,11 @@ impl Worker {
                     login: Login::In,
                     old_login: !token.complete,
                     cannot_save: !token.can_save,
+                    cannot_edit: !token.can_edit,
                     ..Default::default()
                 };
                 self.token = Some(token);
+                self.me = None;
                 Ok(())
             }
             Err(message) => {
@@ -344,6 +438,7 @@ impl Worker {
     fn log_out(&mut self) {
         auth::forget();
         self.token = None;
+        self.me = None;
         *self.shared.lock().unwrap() = Shared::default();
     }
 
@@ -357,6 +452,7 @@ impl Worker {
                 let mut shared = self.shared.lock().unwrap();
                 shared.old_login = !token.complete;
                 shared.cannot_save = !token.can_save;
+                shared.cannot_edit = !token.can_edit;
                 drop(shared);
                 Ok(self.token.insert(token).access.clone())
             }
@@ -420,7 +516,8 @@ impl Worker {
             _ => &body,
         };
         let count = page["items"].as_array().map_or(0, Vec::len);
-        for song in songs(page) {
+        for mut song in songs(page) {
+            song.place += start;
             // The history holds a song once per play.
             if *source != Source::Recent || !list.songs.iter().any(|s| s.uri == song.uri) {
                 list.songs.push(song);
@@ -444,16 +541,22 @@ impl Worker {
             Kind::Playlists => "playlists",
             Kind::Albums => "albums",
         };
-        let result = self.get(&format!("{API}/me/{path}?limit={PAGE}&offset={start}"));
+        // The owner tells which playlists the user may change.
+        let result = self.me().and_then(|me| {
+            let page = self.get(&format!("{API}/me/{path}?limit={PAGE}&offset={start}"))?;
+            Ok((me, page))
+        });
         let mut shared = self.shared.lock().unwrap();
         let Some(shelf) = shared.shelves.get_mut(&kind) else {
             return Ok(());
         };
         shelf.loading = false;
         shelf.failed = result.is_err();
-        let page = result?;
+        let (me, page) = result?;
         let items = page["items"].as_array().map_or(&[][..], Vec::as_slice);
-        shelf.sets.extend(items.iter().filter_map(|v| set(kind, v)));
+        shelf
+            .sets
+            .extend(items.iter().filter_map(|v| set(kind, v, &me)));
         shelf.next += items.len();
         shelf.done = items.is_empty() || page["next"].is_null();
         Ok(())
@@ -491,6 +594,117 @@ impl Worker {
             shared.profile.loading = false;
             shared.profile.data = Some(found);
         }
+        Ok(())
+    }
+
+    fn me(&mut self) -> Result<String, String> {
+        if let Some(me) = &self.me {
+            return Ok(me.clone());
+        }
+        let me = self.get(&format!("{API}/me"))?;
+        let me = me["id"].as_str().unwrap_or("").to_string();
+        self.me = Some(me.clone());
+        Ok(me)
+    }
+
+    /// Sends a change. The answer may be empty.
+    fn send(&mut self, method: &str, url: &str, body: &Value) -> Result<Value, String> {
+        let auth = format!("Bearer {}", self.token()?);
+        let mut answer = send(&self.agent, method, url, &auth, body).map_err(offline)?;
+        if !answer.status().is_success() {
+            return Err(self.explain(&mut answer));
+        }
+        Ok(answer.body_mut().read_json().unwrap_or_default())
+    }
+
+    fn edit(&mut self, edit: &Edit) -> Result<(), String> {
+        let (method, url, body) = edit.call();
+        let result = self.send(method, &url, &body);
+        let me = self.me.clone().unwrap_or_default();
+        let holder = self.shared.clone();
+        let mut shared = holder.lock().unwrap();
+        let notice = match edit {
+            Edit::Create { name, song } => {
+                let answer = result?;
+                if let Some(new) = set(Kind::Playlists, &answer, &me)
+                    && let Some(shelf) = shared.shelves.get_mut(&Kind::Playlists)
+                {
+                    // It is ours, also when we do not know our own ID yet.
+                    let new = Set {
+                        owned: true,
+                        editable: true,
+                        ..new
+                    };
+                    shelf.sets.insert(0, new);
+                    shelf.next += 1;
+                }
+                match (song, answer["id"].as_str()) {
+                    (Some(song), Some(id)) => {
+                        drop(shared);
+                        return self.edit(&Edit::Add {
+                            id: id.into(),
+                            title: name.clone(),
+                            song: song.clone(),
+                        });
+                    }
+                    _ => format!("Created {name}"),
+                }
+            }
+            Edit::Rename { id, name } => {
+                result?;
+                let source = Source::Playlist(id.clone());
+                if let Some(shelf) = shared.shelves.get_mut(&Kind::Playlists) {
+                    for set in shelf.sets.iter_mut().filter(|s| s.source == source) {
+                        set.title = name.clone();
+                    }
+                }
+                format!("Renamed to {name}")
+            }
+            Edit::Delete(gone) => {
+                result?;
+                for shelf in shared.shelves.values_mut() {
+                    let before = shelf.sets.len();
+                    shelf.sets.retain(|s| s.source != gone.source);
+                    shelf.next = shelf.next.saturating_sub(before - shelf.sets.len());
+                }
+                shared.lists.remove(&gone.source);
+                let word = if gone.owned { "Deleted" } else { "Removed" };
+                format!("{word} {}", gone.title)
+            }
+            Edit::Add { id, title, .. } => {
+                result?;
+                // Loads again when it is shown next.
+                shared.lists.remove(&Source::Playlist(id.clone()));
+                format!("Added to {title}")
+            }
+            Edit::Remove { id, .. } | Edit::Move { id, .. } => {
+                if let Err(message) = result {
+                    // The screen already shows the change. Load the real list again.
+                    shared.lists.remove(&Source::Playlist(id.clone()));
+                    return Err(message);
+                }
+                match edit {
+                    Edit::Remove { .. } => "Removed from the playlist".into(),
+                    _ => return Ok(()),
+                }
+            }
+        };
+        shared.notice = Some((notice, Instant::now()));
+        Ok(())
+    }
+
+    fn queue(&mut self, device: &str, uri: &str, title: &str) -> Result<(), String> {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("uri", uri)
+            .append_pair("device_id", device)
+            .finish();
+        self.send(
+            "POST",
+            &format!("{API}/me/player/queue?{query}"),
+            &Value::Null,
+        )?;
+        let text = format!("Added {title} to the queue");
+        self.shared.lock().unwrap().notice = Some((text, Instant::now()));
         Ok(())
     }
 
@@ -570,6 +784,27 @@ impl Worker {
     }
 }
 
+fn send(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    auth: &str,
+    body: &Value,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let request = match method {
+        "POST" => agent.post(url),
+        "PUT" => agent.put(url),
+        // Songs to remove from a playlist go in the body.
+        _ => agent.delete(url).force_send_body(),
+    };
+    let request = request.header("Authorization", auth);
+    if body.is_null() {
+        request.send_empty()
+    } else {
+        request.send_json(body)
+    }
+}
+
 fn offline(error: ureq::Error) -> String {
     format!("Cannot reach Spotify: {error}")
 }
@@ -619,14 +854,15 @@ fn songs_url(source: &Source, start: usize) -> String {
 
 fn songs(page: &Value) -> impl Iterator<Item = Song> + '_ {
     let items = page["items"].as_array().into_iter().flatten();
-    items.filter_map(|item| {
+    items.enumerate().filter_map(|(place, item)| {
         // Playlists wrap songs in `item`, Liked Songs and history in `track`.
         let inner = ["item", "track"].iter().map(|k| &item[*k]);
-        song(inner.into_iter().find(|v| v.is_object()).unwrap_or(item))
+        let found = song(inner.into_iter().find(|v| v.is_object()).unwrap_or(item))?;
+        Some(Song { place, ..found })
     })
 }
 
-fn set(kind: Kind, value: &Value) -> Option<Set> {
+fn set(kind: Kind, value: &Value, me: &str) -> Option<Set> {
     let (value, about) = match kind {
         Kind::Playlists => {
             let owner = value["owner"]["display_name"].as_str().unwrap_or("");
@@ -638,6 +874,7 @@ fn set(kind: Kind, value: &Value) -> Option<Set> {
         }
     };
     let id = value["id"].as_str()?.to_string();
+    let owned = kind == Kind::Playlists && value["owner"]["id"].as_str() == Some(me);
     Some(Set {
         source: match kind {
             Kind::Playlists => Source::Playlist(id),
@@ -647,6 +884,8 @@ fn set(kind: Kind, value: &Value) -> Option<Set> {
         title: value["name"].as_str()?.into(),
         about,
         cover: image_url(&value["images"], 200),
+        owned,
+        editable: owned || value["collaborative"] == true,
     })
 }
 
@@ -691,6 +930,11 @@ fn song(value: &Value) -> Option<Song> {
         thumb: image_url(&value["album"]["images"], 64),
         playable: value["is_playable"] != false,
         cover: image_url(&value["album"]["images"], 200),
+        kept: value["linked_from"]["uri"]
+            .as_str()
+            .or(value["uri"].as_str())?
+            .into(),
+        place: 0,
     })
 }
 
@@ -708,6 +952,32 @@ pub fn image_url(images: &Value, wanted: u64) -> Option<String> {
 }
 
 impl List {
+    /// Takes a song out, and closes the gaps.
+    pub fn remove(&mut self, kept: &str) {
+        let gone: Vec<_> = self.songs.iter().filter(|s| s.kept == kept).collect();
+        let gone: Vec<_> = gone.iter().map(|s| s.place).collect();
+        self.songs.retain(|s| s.kept != kept);
+        for song in &mut self.songs {
+            song.place -= gone.iter().filter(|g| **g < song.place).count();
+        }
+        self.next = self.next.saturating_sub(gone.len());
+    }
+
+    /// Moves the song at one place in front of the song at another place, as Spotify does.
+    pub fn shift(&mut self, from: usize, before: usize) {
+        for song in &mut self.songs {
+            let at = song.place;
+            song.place = match at {
+                _ if at == from && before > from => before - 1,
+                _ if at == from => before,
+                _ if at > from && at < before => at - 1,
+                _ if at >= before && at < from => at + 1,
+                _ => at,
+            };
+        }
+        self.songs.sort_by_key(|s| s.place);
+    }
+
     pub fn can_load(&self) -> bool {
         !self.loading && !self.failed && !self.done
     }
@@ -739,17 +1009,17 @@ mod tests {
     fn reads_playlists_and_albums() {
         let playlist = json!({ "id": "p", "uri": "spotify:playlist:p", "name": "Mix",
             "images": null, "owner": { "display_name": "Me" } });
-        let found = set(Kind::Playlists, &playlist).unwrap();
+        let found = set(Kind::Playlists, &playlist, "x").unwrap();
         assert_eq!(found.source, Source::Playlist("p".into()));
         assert_eq!((found.about.as_str(), found.cover), ("Playlist • Me", None));
         let album = json!({ "album": { "id": "a", "uri": "spotify:album:a", "name": "LP",
             "artists": [{ "name": "X" }], "images": [{ "url": "c", "width": 300 }] } });
-        let found = set(Kind::Albums, &album).unwrap();
+        let found = set(Kind::Albums, &album, "x").unwrap();
         assert_eq!(
             (found.about.as_str(), found.cover.as_deref()),
             ("Album • X", Some("c"))
         );
-        assert!(set(Kind::Playlists, &Value::Null).is_none());
+        assert!(set(Kind::Playlists, &Value::Null, "x").is_none());
 
         let mut local = track("spotify:local:x");
         local["is_local"] = true.into();
@@ -804,6 +1074,125 @@ mod tests {
     }
 
     #[test]
+    fn knows_own_playlists() {
+        let playlist = |owner: &str, together: bool| {
+            let value = json!({ "id": "p", "uri": "u", "name": "Mix", "collaborative": together,
+                "owner": { "id": owner, "display_name": "Me" } });
+            let found = set(Kind::Playlists, &value, "me").unwrap();
+            (found.owned, found.editable)
+        };
+        assert_eq!(playlist("me", false), (true, true));
+        assert_eq!(playlist("you", false), (false, false));
+        assert_eq!(playlist("you", true), (false, true));
+    }
+
+    /// Letters are songs. The dot is an entry that cannot be shown.
+    fn list(text: &str) -> List {
+        let entry = |c: char| match c {
+            '.' => Value::Null,
+            c => json!({ "item": track(&c.to_string()) }),
+        };
+        let page = json!({ "items": text.chars().map(entry).collect::<Vec<_>>() });
+        List {
+            songs: songs(&page).collect(),
+            next: text.len(),
+            ..Default::default()
+        }
+    }
+
+    fn places(list: &List) -> Vec<(&str, usize)> {
+        let songs = list.songs.iter();
+        songs.map(|s| (s.kept.as_str(), s.place)).collect()
+    }
+
+    #[test]
+    fn removes_and_moves_like_spotify() {
+        let mut found = list("ab.ac");
+        found.remove("a");
+        assert_eq!(places(&found), [("b", 0), ("c", 2)]);
+        assert_eq!(found.next, 3);
+
+        let all = "a.bcd";
+        for from in 0..all.len() {
+            for before in 0..=all.len() {
+                let mut found = list(all);
+                found.shift(from, before);
+                let mut letters: Vec<char> = all.chars().collect();
+                let one = letters.remove(from);
+                letters.insert(if before > from { before - 1 } else { before }, one);
+                let expect = list(&letters.iter().collect::<String>());
+                assert_eq!(places(&found), places(&expect), "{from} {before}");
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_copy_of_the_playlist() {
+        let mut other = track("played");
+        other["linked_from"] = json!({ "uri": "kept" });
+        let found = song(&other).unwrap();
+        assert_eq!(
+            (found.uri.as_str(), found.kept.as_str()),
+            ("played", "kept")
+        );
+    }
+
+    fn edits() -> Vec<Edit> {
+        let (id, song) = ("p".to_string(), "s".to_string());
+        vec![
+            Edit::Create {
+                name: "N".into(),
+                song: None,
+            },
+            Edit::Rename {
+                id: id.clone(),
+                name: "N".into(),
+            },
+            Edit::Add {
+                id: id.clone(),
+                title: "N".into(),
+                song: song.clone(),
+            },
+            Edit::Remove {
+                id: id.clone(),
+                song,
+            },
+            Edit::Move {
+                id,
+                from: 3,
+                before: 0,
+            },
+        ]
+    }
+
+    #[test]
+    fn edit_calls() {
+        let calls: Vec<_> = edits().iter().map(Edit::call).collect();
+        let expect = [
+            (
+                "POST",
+                "/me/playlists",
+                json!({ "name": "N", "public": false }),
+            ),
+            ("PUT", "/playlists/p", json!({ "name": "N" })),
+            ("POST", "/playlists/p/items", json!({ "uris": ["s"] })),
+            (
+                "DELETE",
+                "/playlists/p/items",
+                json!({ "items": [{ "uri": "s" }] }),
+            ),
+            (
+                "PUT",
+                "/playlists/p/items",
+                json!({ "range_start": 3, "insert_before": 0, "range_length": 1 }),
+            ),
+        ];
+        for (call, (method, path, body)) in calls.into_iter().zip(expect) {
+            assert_eq!(call, (method, format!("{API}{path}"), body));
+        }
+    }
+
+    #[test]
     fn library_urls() {
         assert_eq!(
             library_url("/contains", "spotify:track:a"),
@@ -843,5 +1232,10 @@ mod tests {
         assert_eq!(put.send_empty().unwrap().status().as_u16(), 401);
         let delete = agent().delete(&url).header("Authorization", "Bearer x");
         assert_eq!(delete.call().unwrap().status().as_u16(), 401);
+        for edit in edits() {
+            let (method, url, body) = edit.call();
+            let answer = send(&agent(), method, &url, "Bearer x", &body).unwrap();
+            assert_eq!(answer.status().as_u16(), 401, "{edit:?}");
+        }
     }
 }

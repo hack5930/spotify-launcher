@@ -9,6 +9,7 @@ mod glass;
 mod images;
 mod lyrics;
 mod lyrics_view;
+mod manage;
 mod pages;
 mod player;
 mod profile;
@@ -177,6 +178,11 @@ struct Launcher {
     discord: Discord,
     /// The Discord application ID while it is typed.
     discord_typed: String,
+    /// Picked in a menu, done after drawing.
+    todo: Vec<manage::Do>,
+    dialog: Option<manage::Dialog>,
+    /// Just opened, so its text wants the keyboard.
+    dialog_opened: bool,
     /// Problems that stay, such as a second copy of the program.
     broken: Option<String>,
 }
@@ -186,6 +192,7 @@ impl Launcher {
         let ctx = &cc.egui_ctx;
         ctx.set_theme(egui::Theme::Dark);
         round_corners(cc);
+        manage::set_look(ctx);
         lyrics_view::add_font(ctx);
         let (shared, requests) = api::start(ctx.clone());
         let callbacks = requests.clone();
@@ -233,6 +240,9 @@ impl Launcher {
                 load_text("discord_on").as_deref() == Some("1"),
             ),
             discord_typed: String::new(),
+            todo: Vec::new(),
+            dialog: None,
+            dialog_opened: false,
             broken,
         }
     }
@@ -359,9 +369,28 @@ impl Launcher {
         let title = RichText::new(title)
             .font(lyrics_view::bold(19.0))
             .color(Color32::WHITE);
-        ui.put(line(14.0, 26.0), egui::Label::new(title).truncate());
+        // Room for the dots at the right, and as much at the left, so it stays in the middle.
+        let place = line(14.0, 26.0).shrink2(vec2(26.0, 0.0));
+        ui.put(place, egui::Label::new(title).truncate());
         let artist = RichText::new(artist).size(14.0).color(SOFT);
         ui.put(line(40.0, 20.0), egui::Label::new(artist).truncate());
+        let song = self.playing.as_ref().and_then(|p| {
+            let uri = p.library_uri()?.to_string();
+            Some((uri, p.title.clone()))
+        });
+        if let Some((uri, title)) = song {
+            let at = pos2(line(0.0, 0.0).right() - 10.0, card.top() + 27.0);
+            let id = ui.scope_id().with("song dots");
+            let dots = draw::dots(ui, id, at, "More", false);
+            let holder = self.shared.clone();
+            self.song_menu(
+                &holder.lock().unwrap(),
+                &dots,
+                Some(&dots),
+                (&uri, &title),
+                None,
+            );
+        }
         self.time_bar(ui, line(72.0, 5.0));
 
         let on = self.playing.is_some();
@@ -444,13 +473,7 @@ impl Launcher {
             self.ask(Request::Login);
             return;
         }
-        // Shown at once. Taken back if Spotify refuses.
-        let mut shared = self.shared.lock().unwrap();
-        shared.saved.insert(uri.into(), Some(!saved));
-        self.ask(Request::Save {
-            uri: uri.into(),
-            on: !saved,
-        });
+        self.like(uri, !saved);
     }
 
     /// Replaces the bar of Windows: move the window, minimize, full screen, close.
@@ -1003,6 +1026,8 @@ impl eframe::App for Launcher {
         if self.full_screen {
             self.full_screen_view(ui, full);
             self.show_cloud(ui, None);
+            self.work();
+            self.dialogs(ui.ctx());
             return;
         }
         let mut inner = full.shrink(16.0);
@@ -1027,6 +1052,13 @@ impl eframe::App for Launcher {
             if draw::pill(ui, &self.glass, &message, line, Some(red), true) {
                 self.shared.lock().unwrap().error = None;
             }
+        } else if let Some(text) = self.notice(ui.ctx()) {
+            let line = Rect::from_min_max(pos2(area.left(), area.bottom() - 32.0), area.max);
+            area.max.y -= 42.0;
+            let green = Color32::from_rgb(24, 120, 62);
+            if draw::pill(ui, &self.glass, &text, line, Some(green), true) {
+                self.shared.lock().unwrap().notice = None;
+            }
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| match login {
             Login::In => self.library_panel(ui),
@@ -1039,6 +1071,8 @@ impl eframe::App for Launcher {
         });
         self.show_cloud(ui, place);
         self.glass.window_rim(ui.painter());
+        self.work();
+        self.dialogs(ui.ctx());
     }
 
     fn on_exit(&mut self) {
@@ -1134,16 +1168,21 @@ fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(14.0).color(SOFT));
 }
 
-fn song_row(ui: &mut egui::Ui, song: &Song, now: bool, image: Option<egui::TextureId>) -> bool {
-    let sense = if song.playable {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, ROW), sense);
+/// Gives whether to play the song, the whole row, and its dots.
+fn song_row(
+    ui: &mut egui::Ui,
+    song: &Song,
+    now: bool,
+    image: Option<egui::TextureId>,
+) -> (bool, egui::Response, egui::Response) {
+    let size = vec2(ui.available_width() - 8.0, ROW);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let name = format!("{}, {}", song.title, song.artist);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, song.playable, &name));
-    if song.playable && (response.hovered() || response.has_focus()) {
+    let dots_at = pos2(rect.right() - 18.0, rect.center().y);
+    let lit = ui.rect_contains_pointer(rect);
+    let id = response.id.with("dots");
+    if song.playable && (response.hovered() || response.has_focus() || lit) {
         ui.painter()
             .rect_filled(rect, 16.0, Color32::from_white_alpha(26));
     }
@@ -1163,7 +1202,7 @@ fn song_row(ui: &mut egui::Ui, song: &Song, now: bool, image: Option<egui::Textu
         _ => Color32::WHITE,
     };
     let left = cover.right() + 12.0;
-    let right = rect.right() - 54.0;
+    let right = rect.right() - 82.0;
     one_line(
         ui,
         &song.title,
@@ -1181,17 +1220,18 @@ fn song_row(ui: &mut egui::Ui, song: &Song, now: bool, image: Option<egui::Textu
         right - left,
     );
     ui.painter().text(
-        pos2(rect.right() - 10.0, rect.center().y),
+        pos2(rect.right() - 40.0, rect.center().y),
         egui::Align2::RIGHT_CENTER,
         clock(song.length),
         egui::FontId::proportional(12.0),
         SOFT,
     );
+    let dots = draw::dots(ui, id, dots_at, "More", lit);
     if song.playable {
-        return response.clicked();
+        return (response.clicked(), response, dots);
     }
-    response.on_hover_text("Not available on Spotify in your country");
-    false
+    let response = response.on_hover_text("Not available on Spotify in your country");
+    (false, response, dots)
 }
 
 fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, at: egui::Pos2, width: f32) {
@@ -1233,6 +1273,8 @@ mod tests {
                 thumb: None,
                 playable: i != 3,
                 cover: None,
+                kept: i.to_string(),
+                place: i,
             })
             .collect();
         for picked in [0, 5, 50, 199] {
