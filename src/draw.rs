@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
+use crate::api::Artist;
 use crate::glass::{Glass, Look};
 use crate::lyrics_view::bold;
 
@@ -264,6 +265,77 @@ pub fn dots(
             .circle_filled(center + vec2(x, 0.0), 1.7, color);
     }
     response
+}
+
+/// Small cross that removes or clears something.
+pub fn cross(ui: &mut egui::Ui, id: egui::Id, center: Pos2, name: &str) -> bool {
+    let rect = Rect::from_center_size(center, Vec2::splat(26.0));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let on = response.hovered() || response.has_focus();
+    if on {
+        ui.painter()
+            .circle_filled(center, 12.0, Color32::from_white_alpha(36));
+    }
+    let stroke = Stroke::new(1.8, Color32::from_white_alpha(if on { 235 } else { 150 }));
+    for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {
+        ui.painter().line_segment([center - d, center + d], stroke);
+    }
+    response.on_hover_text(name).clicked()
+}
+
+/// Names with commas between them. Each name opens its artist. Returns the clicked one.
+pub fn artist_links(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    artists: &[Artist],
+    size: f32,
+    at: Pos2,
+    width: f32,
+) -> Option<Artist> {
+    let soft = Color32::from_rgba_premultiplied(178, 178, 178, 178);
+    let line = |ui: &egui::Ui, text: String, x: f32, line: Stroke| {
+        let color = if line.is_empty() {
+            soft
+        } else {
+            Color32::WHITE
+        };
+        let font = egui::FontId::proportional(size);
+        let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+        job.sections[0].format.underline = line;
+        job.wrap = egui::text::TextWrapping::truncate_at_width((at.x + width - x).max(0.0));
+        ui.painter().layout_job(job)
+    };
+    let mut clicked = None;
+    let mut x = at.x;
+    for (i, artist) in artists.iter().enumerate() {
+        // No room for even a letter.
+        if x + size > at.x + width {
+            break;
+        }
+        let place = pos2(x, at.y);
+        let mut text = line(ui, artist.name.clone(), x, Stroke::NONE);
+        let rect = Rect::from_min_size(place, text.size());
+        let response = ui
+            .interact(rect, id.with(("artist", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &artist.name));
+        if response.hovered() || response.has_focus() {
+            text = line(ui, artist.name.clone(), x, Stroke::new(1.0, Color32::WHITE));
+        }
+        ui.painter().galley(place, text, soft);
+        x = rect.right();
+        if i + 1 < artists.len() {
+            let comma = line(ui, ", ".into(), x, Stroke::NONE);
+            let wide = comma.size().x;
+            ui.painter().galley(pos2(x, at.y), comma, soft);
+            x += wide;
+        }
+        if response.clicked() {
+            clicked = Some(artist.clone());
+        }
+    }
+    clicked
 }
 
 /// Heart for Liked Songs: an outline, or filled when the song is in there.

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod artist;
 mod auth;
 mod cloud;
 mod discord;
@@ -13,13 +14,14 @@ mod manage;
 mod pages;
 mod player;
 mod profile;
+mod search;
 mod server;
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use api::{Login, Play, Request, Set, Shared, Song, Source};
+use api::{Artist, Login, Play, Request, Shared, Song, Source};
 use cloud::Cloud;
 use discord::{Activity, Discord};
 use draw::{GREEN, button, clock};
@@ -29,7 +31,7 @@ use glass::{Glass, Look};
 use images::Images;
 use lyrics::{Library, Wanted};
 use lyrics_view::{Action, LyricsView};
-use pages::Filter;
+use pages::{Filter, View};
 use player::{Event, Player, Playing};
 
 /// Second-level text: white that lets the glass through.
@@ -45,7 +47,7 @@ const ROW: f32 = 52.0;
 /// Width of the bar with the tabs.
 const TABS: f32 = 350.0;
 /// Search starts by itself after this pause in typing.
-const TYPING_PAUSE: Duration = Duration::from_millis(600);
+const TYPING_PAUSE: Duration = Duration::from_millis(400);
 /// One notch of the mouse wheel on the time bar, in seconds.
 const WHEEL_SECONDS: f32 = 5.0;
 /// One notch of the mouse wheel on the volume, in percent.
@@ -172,8 +174,13 @@ struct Launcher {
     muted: bool,
     tab: Tab,
     filter: Filter,
-    /// The playlist or album on screen, in Home or Library.
-    open: Option<Set>,
+    /// Pages opened on top of the tab. The last one is on screen, Back closes it.
+    open: Vec<View>,
+    /// Which kind of results the Search tab shows.
+    show: search::Show,
+    recent: Vec<search::Recent>,
+    /// The search box wants the keyboard.
+    focus_search: bool,
     query: String,
     typed: String,
     typed_at: Option<Instant>,
@@ -235,7 +242,10 @@ impl Launcher {
             muted: false,
             tab: Tab::Home,
             filter: Filter::default(),
-            open: None,
+            open: Vec::new(),
+            show: search::Show::default(),
+            recent: search::load_recent(),
+            focus_search: false,
             query: String::new(),
             typed: String::new(),
             typed_at: None,
@@ -273,7 +283,7 @@ impl Launcher {
                     }
                 }
                 Event::NotReady => self.device = None,
-                Event::State(playing) => self.spotify_plays(playing),
+                Event::State(playing) => self.spotify_plays(playing.map(|p| *p)),
                 Event::Error(message) => {
                     self.shared.lock().unwrap().error = Some(format!("Player: {message}"));
                 }
@@ -418,9 +428,41 @@ impl Launcher {
             .color(Color32::WHITE);
         // Room for the dots at the right, and as much at the left, so it stays in the middle.
         let place = line(14.0, 26.0).shrink2(vec2(26.0, 0.0));
-        ui.put(place, egui::Label::new(title).truncate());
-        let artist = RichText::new(artist).size(14.0).color(SOFT);
-        ui.put(line(40.0, 20.0), egui::Label::new(artist).truncate());
+        let album = self.playing.as_ref().and_then(|p| p.album.clone());
+        let mut show = None;
+        if let Some(album) = album.clone() {
+            let label = egui::Label::new(title).truncate().sense(Sense::click());
+            let response = ui.put(place, label);
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.on_hover_text("Go to album").clicked() {
+                show = Some(View::Set(album));
+            }
+        } else {
+            ui.put(place, egui::Label::new(title).truncate());
+        }
+        let by = self.playing.as_ref().map_or(Vec::new(), |p| p.by.clone());
+        if by.is_empty() {
+            let artist = RichText::new(artist).size(14.0).color(SOFT);
+            ui.put(line(40.0, 20.0), egui::Label::new(artist).truncate());
+        } else {
+            let font = egui::FontId::proportional(14.0);
+            let names: Vec<_> = by.iter().map(|a| a.name.as_str()).collect();
+            let text = ui
+                .painter()
+                .layout_no_wrap(names.join(", "), font, Color32::WHITE);
+            let row = line(40.0, 20.0);
+            let left = row.center().x - (text.size().x / 2.0).min(row.width() / 2.0);
+            let id = ui.scope_id().with("artists of the song");
+            let at = pos2(left, row.top() + 1.0);
+            // A bit wider than the text, so rounding does not cut it.
+            let room = row.right() + 2.0 - left;
+            if let Some(artist) = draw::artist_links(ui, id, &by, 14.0, at, room) {
+                show = Some(View::Artist(artist));
+            }
+        }
+        if let Some(view) = show {
+            self.todo.push(manage::Do::Show(view));
+        }
         let song = self.playing.as_ref().and_then(|p| {
             let uri = p.library_uri()?.to_string();
             Some((uri, p.title.clone()))
@@ -435,6 +477,7 @@ impl Launcher {
                 &dots,
                 Some(&dots),
                 (&uri, &title),
+                (&by, album.as_ref()),
                 None,
             );
         }
@@ -645,6 +688,23 @@ impl Launcher {
         });
         if f11 || (escape && self.full_screen) {
             self.set_full_screen(ctx, !self.full_screen);
+        }
+        let find = ctx.input(|i| {
+            let keys = [egui::Key::F, egui::Key::K, egui::Key::L];
+            i.modifiers.command && keys.iter().any(|k| i.key_pressed(*k))
+        });
+        let can_find = self.dialog.is_none() && self.shared.lock().unwrap().login == Login::In;
+        if find && can_find {
+            if self.full_screen {
+                self.set_full_screen(ctx, false);
+            }
+            self.tab = Tab::Search;
+            self.open.clear();
+            self.focus_search = true;
+        }
+        // The back button at the side of many mice.
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+            self.open.pop();
         }
         // Space must still type in the search box and press focused buttons.
         let free = ctx.memory(|m| m.focused().is_none());
@@ -910,7 +970,11 @@ impl Launcher {
         self.playing = None;
         self.waiting = None;
         self.later.clear();
-        self.open = None;
+        self.open.clear();
+        self.typed.clear();
+        self.typed_at = None;
+        self.query.clear();
+        self.forget_recent();
         self.tab = Tab::Home;
         self.ask(Request::Logout);
     }
@@ -947,10 +1011,10 @@ impl Launcher {
             return;
         }
         let inside = egui::UiBuilder::new().max_rect(panel.shrink2(vec2(10.0, 10.0)));
-        ui.scope_builder(inside, |ui| match (self.tab, self.open.clone()) {
-            (Tab::Search, _) if self.query.is_empty() => note(ui, "Type to search"),
-            (Tab::Search, _) => self.song_list(ui, &Source::Search(self.query.clone()), None, None),
-            (_, Some(set)) => self.set_page(ui, &set),
+        ui.scope_builder(inside, |ui| match (self.tab, self.open.last().cloned()) {
+            (_, Some(View::Set(set))) => self.set_page(ui, &set),
+            (_, Some(View::Artist(artist))) => self.artist_page(ui, &artist),
+            (Tab::Search, None) => self.search_page(ui),
             (Tab::Library, None) => self.library(ui),
             (Tab::Profile, None) => self.profile_page(ui),
             _ => self.home(ui),
@@ -1006,7 +1070,8 @@ impl Launcher {
                     self.shared.lock().unwrap().lists.remove(&Source::Recent);
                 }
                 self.tab = tab;
-                self.open = None;
+                self.open.clear();
+                self.focus_search = tab == Tab::Search;
             }
         }
     }
@@ -1067,23 +1132,38 @@ impl Launcher {
             SOFT,
         );
         let edit = egui::TextEdit::singleline(&mut self.typed)
-            .hint_text("Song or artist")
+            .hint_text("What do you want to play?")
             .font(egui::FontId::proportional(16.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY);
         let text = Rect::from_min_max(
             pos2(place.left() + 40.0, place.top() + 8.0),
-            pos2(place.right() - 18.0, place.bottom() - 8.0),
+            pos2(place.right() - 42.0, place.bottom() - 8.0),
         );
         let response = ui.put(text, edit);
-        if response.changed() {
+        let mut changed = response.changed();
+        if !self.typed.is_empty() {
+            let at = pos2(place.right() - 22.0, place.center().y);
+            let id = ui.scope_id().with("clear search");
+            if draw::cross(ui, id, at, "Clear search") {
+                self.typed.clear();
+                self.focus_search = true;
+                changed = true;
+            }
+        }
+        if std::mem::take(&mut self.focus_search) {
+            response.request_focus();
+        }
+        if changed {
+            // Back from an opened page to the results.
+            self.open.clear();
             self.typed_at = Some(Instant::now());
         }
         let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if let Some(at) = self.typed_at {
             let left = TYPING_PAUSE.saturating_sub(at.elapsed());
-            if entered || left.is_zero() {
+            if entered || left.is_zero() || self.typed.trim().is_empty() {
                 self.typed_at = None;
                 self.query = self.typed.trim().to_string();
             } else {
@@ -1138,7 +1218,7 @@ impl eframe::App for Launcher {
         if self.full_screen {
             self.full_screen_view(ui, full);
             self.show_cloud(ui, None);
-            self.work();
+            self.work(&ui.ctx().clone());
             self.dialogs(ui.ctx());
             return;
         }
@@ -1183,7 +1263,7 @@ impl eframe::App for Launcher {
         });
         self.show_cloud(ui, place);
         self.glass.window_rim(ui.painter());
-        self.work();
+        self.work(&ui.ctx().clone());
         self.dialogs(ui.ctx());
     }
 
@@ -1306,14 +1386,21 @@ fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(14.0).color(SOFT));
 }
 
-/// Gives whether to play the song, the whole row, and its dots.
+struct RowHit {
+    play: bool,
+    row: egui::Response,
+    dots: egui::Response,
+    /// The clicked name.
+    artist: Option<Artist>,
+}
+
 fn song_row(
     ui: &mut egui::Ui,
     song: &Song,
     now: bool,
     image: Option<egui::TextureId>,
     can_drag: bool,
-) -> (bool, egui::Response, egui::Response) {
+) -> RowHit {
     let size = vec2(ui.available_width() - 8.0, ROW);
     let sense = if can_drag {
         Sense::click_and_drag()
@@ -1355,14 +1442,14 @@ fn song_row(
         pos2(left, rect.top() + 8.0),
         right - left,
     );
-    one_line(
-        ui,
-        &song.artist,
-        12.0,
-        SOFT,
-        pos2(left, rect.top() + 28.0),
-        right - left,
-    );
+    let at = pos2(left, rect.top() + 28.0);
+    let artist = if song.by.is_empty() {
+        one_line(ui, &song.artist, 12.0, SOFT, at, right - left);
+        None
+    } else {
+        let id = response.id.with("artists");
+        draw::artist_links(ui, id, &song.by, 12.0, at, right - left)
+    };
     ui.painter().text(
         pos2(rect.right() - 40.0, rect.center().y),
         egui::Align2::RIGHT_CENTER,
@@ -1372,10 +1459,19 @@ fn song_row(
     );
     let dots = draw::dots(ui, id, dots_at, "More", lit);
     if song.playable {
-        return (response.clicked(), response, dots);
+        return RowHit {
+            play: response.clicked(),
+            row: response,
+            dots,
+            artist,
+        };
     }
-    let response = response.on_hover_text("Not available on Spotify in your country");
-    (false, response, dots)
+    RowHit {
+        play: false,
+        row: response.on_hover_text("Not available on Spotify in your country"),
+        dots,
+        artist,
+    }
 }
 
 fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, at: egui::Pos2, width: f32) {
@@ -1424,14 +1520,8 @@ mod tests {
         let songs: Vec<_> = (0..200)
             .map(|i| Song {
                 uri: i.to_string(),
-                title: String::new(),
-                artist: String::new(),
-                length: Duration::ZERO,
-                thumb: None,
                 playable: i != 3,
-                cover: None,
-                kept: i.to_string(),
-                place: i,
+                ..Default::default()
             })
             .collect();
         for picked in [0, 5, 50, 199] {

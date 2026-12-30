@@ -19,7 +19,7 @@ const SEARCH_PAGE: usize = 10;
 const PAGE: usize = 50;
 const SEARCH_LAST: usize = 1000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Song {
     pub uri: String,
     pub title: String,
@@ -34,6 +34,10 @@ pub struct Song {
     pub kept: String,
     /// Place in its list at Spotify. Entries that cannot be shown count too.
     pub place: usize,
+    /// The artists one by one, to open their pages.
+    pub by: Vec<Artist>,
+    /// Songs of an album page come without it.
+    pub album: Option<Set>,
 }
 
 /// Where a list of songs comes from.
@@ -48,6 +52,59 @@ pub enum Source {
     Search(String),
     Playlist(String),
     Album(String),
+    /// The best known songs of an artist.
+    Artist {
+        id: String,
+        name: String,
+    },
+}
+
+/// Where a list of cards comes from. The text is what was searched.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Cards {
+    Artists(String),
+    Albums(String),
+    Playlists(String),
+    /// Records of the artist with this ID.
+    By(String, Group),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Group {
+    Albums,
+    Singles,
+    AppearsOn,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Card {
+    Artist(Artist),
+    Set(Set),
+}
+
+#[derive(Default)]
+pub struct CardList {
+    pub cards: Vec<Card>,
+    pub loading: bool,
+    pub failed: bool,
+    pub done: bool,
+    next: usize,
+}
+
+/// What Spotify thinks was meant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Top {
+    Song(Song),
+    Card(Card),
+}
+
+/// The first answer to a search. The songs and cards go to their own lists.
+#[derive(Default)]
+pub struct Find {
+    pub top: Option<Top>,
+    pub loading: bool,
+    pub failed: bool,
+    pub ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,6 +126,10 @@ pub struct Set {
     pub owned: bool,
     /// The user may change its songs.
     pub editable: bool,
+    /// The artists of an album.
+    pub by: Vec<Artist>,
+    /// Such as "Single • 2024". Empty for playlists.
+    pub detail: String,
 }
 
 #[derive(Default)]
@@ -157,8 +218,10 @@ pub struct List {
     next: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Often only a name and ID, because songs come without pictures of their artists.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Artist {
+    pub id: String,
     pub name: String,
     pub picture: Option<String>,
 }
@@ -216,6 +279,10 @@ pub struct Shared {
     pub lists: HashMap<Source, List>,
     pub shelves: HashMap<Kind, Shelf>,
     pub profile: ProfilePage,
+    pub finds: HashMap<String, Find>,
+    pub cards: HashMap<Cards, CardList>,
+    /// Pictures of artists by ID. `None` while Spotify has not told yet.
+    pub portraits: HashMap<String, Option<String>>,
     /// The saved login is from before Home and playlists. Those need a new one.
     pub old_login: bool,
     /// The saved login is from before the heart button, so it may not change Liked Songs.
@@ -247,6 +314,11 @@ pub enum Request {
     PlayerToken,
     MoreSongs(Source),
     MoreSets(Kind),
+    MoreCards(Cards),
+    /// Everything that fits these words.
+    Search(String),
+    /// The picture of the artist with this ID.
+    Portrait(String),
     Profile,
     /// Is this song in Liked Songs?
     CheckSaved(String),
@@ -304,7 +376,14 @@ impl Play {
 impl Request {
     /// These must not wait behind long lists.
     fn is_urgent(&self) -> bool {
-        !matches!(self, Self::MoreSongs(_) | Self::MoreSets(_) | Self::Profile)
+        !matches!(
+            self,
+            Self::MoreSongs(_)
+                | Self::MoreSets(_)
+                | Self::MoreCards(_)
+                | Self::Portrait(_)
+                | Self::Profile
+        )
     }
 }
 
@@ -370,6 +449,13 @@ impl Worker {
             let Some(request) = queue.remove(urgent) else {
                 continue;
             };
+            if let Request::Search(old) = &request
+                && queue.iter().any(|r| matches!(r, Request::Search(_)))
+            {
+                // The user typed on, so nobody waits for this one.
+                self.shared.lock().unwrap().finds.remove(old);
+                continue;
+            }
             let result = match request {
                 Request::Login => {
                     let (url, pending) = auth::begin();
@@ -388,6 +474,12 @@ impl Worker {
                 }),
                 Request::MoreSongs(source) => self.more_songs(&source),
                 Request::MoreSets(kind) => self.more_sets(kind),
+                Request::MoreCards(cards) => self.more_cards(&cards),
+                Request::Search(query) => self.search(&query),
+                Request::Portrait(id) => {
+                    self.portrait(id);
+                    Ok(())
+                }
                 Request::Profile => self.profile(),
                 Request::CheckSaved(uri) => {
                     self.check_saved(&uri);
@@ -519,25 +611,62 @@ impl Worker {
         list.loading = false;
         list.failed = result.is_err();
         let body = result?;
-        let page = match source {
-            Source::Search(_) => &body["tracks"],
-            _ => &body,
-        };
-        let count = page["items"].as_array().map_or(0, Vec::len);
-        for mut song in songs(page) {
-            song.place += start;
-            // The history holds a song once per play.
-            if *source != Source::Recent || !list.songs.iter().any(|s| s.uri == song.uri) {
-                list.songs.push(song);
-            }
-        }
-        list.next += count;
-        list.done = match source {
-            Source::Recent | Source::Top | Source::TopYear => true,
-            Source::Search(_) if list.next + SEARCH_PAGE > SEARCH_LAST => true,
-            _ => count == 0 || page["next"].is_null(),
-        };
+        list.take(source, &body);
         Ok(())
+    }
+
+    fn more_cards(&mut self, cards: &Cards) -> Result<(), String> {
+        let start = match self.shared.lock().unwrap().cards.get(cards) {
+            Some(list) if list.loading => list.next,
+            _ => return Ok(()),
+        };
+        let result = self.get(&cards_url(cards, start));
+        let me = self.me.clone().unwrap_or_default();
+        let mut shared = self.shared.lock().unwrap();
+        let Some(list) = shared.cards.get_mut(cards) else {
+            return Ok(());
+        };
+        list.loading = false;
+        list.failed = result.is_err();
+        list.take(cards, &result?, &me);
+        Ok(())
+    }
+
+    /// One call for the whole first page of results.
+    fn search(&mut self, query: &str) -> Result<(), String> {
+        let url = search_url(query, "track,artist,album,playlist", 0);
+        let result = self.get(&format!("{url}&best_match=true"));
+        // Tells which playlists are the user's own. The results are good without it too.
+        let me = self.me().unwrap_or_default();
+        let mut shared = self.shared.lock().unwrap();
+        // Gone after a logout.
+        let Some(find) = shared.finds.get_mut(query) else {
+            return Ok(());
+        };
+        find.loading = false;
+        find.failed = result.is_err();
+        let body = result?;
+        find.ready = true;
+        find.top = top(query, &body, &me);
+        let source = Source::Search(query.into());
+        let mut list = List::default();
+        list.take(&source, &body);
+        shared.lists.insert(source, list);
+        for cards in [Cards::Artists, Cards::Albums, Cards::Playlists] {
+            let cards = cards(query.into());
+            let mut list = CardList::default();
+            list.take(&cards, &body, &me);
+            shared.cards.insert(cards, list);
+        }
+        Ok(())
+    }
+
+    /// Problems stay quiet: the page then shows the first letter of the name.
+    fn portrait(&mut self, id: String) {
+        if let Ok(artist) = self.get(&format!("{API}/artists/{id}")) {
+            let picture = image_url(&artist["images"], 200);
+            self.shared.lock().unwrap().portraits.insert(id, picture);
+        }
     }
 
     fn more_sets(&mut self, kind: Kind) -> Result<(), String> {
@@ -676,6 +805,9 @@ impl Worker {
                     shelf.next = shelf.next.saturating_sub(before - shelf.sets.len());
                 }
                 shared.lists.remove(&gone.source);
+                if let Some(uri) = &gone.uri {
+                    shared.saved.insert(uri.clone(), Some(false));
+                }
                 let word = if gone.owned { "Deleted" } else { "Removed" };
                 format!("{word} {}", gone.title)
             }
@@ -746,7 +878,18 @@ impl Worker {
             }
             return result;
         }
-        // Load Liked Songs again when it is shown next.
+        // Load the library again when it is shown next.
+        let kind = match uri.split(':').nth(1) {
+            Some("album") => Some(Kind::Albums),
+            Some("playlist") => Some(Kind::Playlists),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            shared.shelves.remove(&kind);
+            let word = if on { "Added to" } else { "Removed from" };
+            shared.notice = Some((format!("{word} your library"), Instant::now()));
+            return Ok(());
+        }
         shared.lists.remove(&Source::Liked);
         if let Some(count) = shared.profile.data.as_mut().and_then(|p| p.liked.as_mut()) {
             *count = if on {
@@ -863,11 +1006,11 @@ fn songs_url(source: &Source, start: usize) -> String {
         Source::Recent => format!("{API}/me/player/recently-played?limit={PAGE}"),
         Source::Top => format!("{API}/me/top/tracks?limit={PAGE}&time_range=short_term"),
         Source::TopYear => format!("{API}/me/top/tracks?limit={PAGE}&time_range=long_term"),
-        Source::Search(query) => {
-            let q = form_urlencoded::Serializer::new(String::new())
-                .append_pair("q", query)
-                .finish();
-            format!("{API}/search?{q}&type=track&limit={SEARCH_PAGE}&offset={start}")
+        Source::Search(query) => search_url(query, "track", start),
+        // Spotify removed the list of top songs. A search gives the best known ones first.
+        Source::Artist { name, .. } => {
+            let query = format!("artist:\"{}\"", name.replace('"', " "));
+            search_url(&query, "track", start)
         }
         Source::Playlist(id) => {
             format!("{API}/playlists/{id}/items?limit={PAGE}&offset={start}&{MARKET}")
@@ -876,6 +1019,50 @@ fn songs_url(source: &Source, start: usize) -> String {
             format!("{API}/albums/{id}/tracks?limit={PAGE}&offset={start}&{MARKET}")
         }
     }
+}
+
+fn search_url(query: &str, types: &str, start: usize) -> String {
+    let q = form_urlencoded::Serializer::new(String::new())
+        .append_pair("q", query)
+        .append_pair("type", types)
+        .finish();
+    format!("{API}/search?{q}&limit={SEARCH_PAGE}&offset={start}")
+}
+
+fn cards_url(cards: &Cards, start: usize) -> String {
+    match cards {
+        Cards::Artists(query) => search_url(query, "artist", start),
+        Cards::Albums(query) => search_url(query, "album", start),
+        Cards::Playlists(query) => search_url(query, "playlist", start),
+        Cards::By(id, group) => {
+            let groups = match group {
+                Group::Albums => "album",
+                Group::Singles => "single",
+                Group::AppearsOn => "appears_on,compilation",
+            };
+            format!(
+                "{API}/artists/{id}/albums?include_groups={groups}&limit={SEARCH_PAGE}&offset={start}&{MARKET}"
+            )
+        }
+    }
+}
+
+/// Without a best match from Spotify: the artist with exactly this name, else the first song.
+fn top(query: &str, body: &Value, me: &str) -> Option<Top> {
+    let best = &body["best_match"]["items"][0];
+    let best = match best["type"].as_str() {
+        Some("track") => song(best).map(Top::Song),
+        Some("artist") => artist(best).map(|a| Top::Card(Card::Artist(a))),
+        Some("album") => album(best).map(|s| Top::Card(Card::Set(s))),
+        Some("playlist") => set(Kind::Playlists, best, me).map(|s| Top::Card(Card::Set(s))),
+        _ => None,
+    };
+    best.or_else(|| {
+        let mut artists = artists_of(&body["artists"]).into_iter();
+        let same = artists.find(|a| a.name.to_lowercase() == query.to_lowercase());
+        same.map(|a| Top::Card(Card::Artist(a)))
+    })
+    .or_else(|| songs(&body["tracks"]).next().map(Top::Song))
 }
 
 fn songs(page: &Value) -> impl Iterator<Item = Song> + '_ {
@@ -889,30 +1076,67 @@ fn songs(page: &Value) -> impl Iterator<Item = Song> + '_ {
 }
 
 fn set(kind: Kind, value: &Value, me: &str) -> Option<Set> {
-    let (value, about) = match kind {
-        Kind::Playlists => {
-            let owner = value["owner"]["display_name"].as_str().unwrap_or("");
-            (value, format!("Playlist • {owner}"))
-        }
-        Kind::Albums => {
-            let album = &value["album"];
-            (album, format!("Album • {}", artists(album)?))
-        }
-    };
-    let id = value["id"].as_str()?.to_string();
-    let owned = kind == Kind::Playlists && value["owner"]["id"].as_str() == Some(me);
+    if kind == Kind::Albums {
+        return album(&value["album"]);
+    }
+    let owner = value["owner"]["display_name"].as_str().unwrap_or("");
+    let about = format!("Playlist • {owner}");
+    let owned = value["owner"]["id"].as_str() == Some(me);
     Some(Set {
-        source: match kind {
-            Kind::Playlists => Source::Playlist(id),
-            Kind::Albums => Source::Album(id),
-        },
+        source: Source::Playlist(value["id"].as_str()?.into()),
         uri: Some(value["uri"].as_str()?.into()),
         title: value["name"].as_str()?.into(),
         about,
         cover: image_url(&value["images"], 200),
         owned,
         editable: owned || value["collaborative"] == true,
+        by: Vec::new(),
+        detail: String::new(),
     })
+}
+
+/// Also for the album the player tells about, which has only a link, name and images.
+pub fn album(value: &Value) -> Option<Set> {
+    let word = match value["album_type"].as_str() {
+        Some("single") => "Single",
+        Some("compilation") => "Compilation",
+        _ => "Album",
+    };
+    let with = |text: &str| match text {
+        "" => word.to_string(),
+        text => format!("{word} • {text}"),
+    };
+    let year = value["release_date"].as_str().and_then(|d| d.get(..4));
+    Some(Set {
+        source: Source::Album(id_of(value)?),
+        uri: Some(value["uri"].as_str()?.into()),
+        title: value["name"].as_str()?.into(),
+        about: with(&artists(value).unwrap_or_default()),
+        cover: image_url(&value["images"], 200),
+        owned: false,
+        editable: false,
+        by: artist_links(value),
+        detail: with(year.unwrap_or("")),
+    })
+}
+
+/// The player gives links such as `spotify:artist:x` instead of IDs.
+fn id_of(value: &Value) -> Option<String> {
+    let uri = || value["uri"].as_str()?.rsplit(':').next();
+    value["id"].as_str().or_else(uri).map(Into::into)
+}
+
+fn artist(value: &Value) -> Option<Artist> {
+    Some(Artist {
+        id: id_of(value)?,
+        name: value["name"].as_str()?.into(),
+        picture: image_url(&value["images"], 200),
+    })
+}
+
+pub fn artist_links(value: &Value) -> Vec<Artist> {
+    let all = value["artists"].as_array().into_iter().flatten();
+    all.filter_map(artist).collect()
 }
 
 fn profile(me: &Value) -> Profile {
@@ -928,12 +1152,6 @@ fn profile(me: &Value) -> Profile {
 
 fn artists_of(page: &Value) -> Vec<Artist> {
     let items = page["items"].as_array().into_iter().flatten();
-    let artist = |v: &Value| {
-        Some(Artist {
-            name: v["name"].as_str()?.into(),
-            picture: image_url(&v["images"], 200),
-        })
-    };
     items.filter_map(artist).collect()
 }
 
@@ -961,6 +1179,8 @@ fn song(value: &Value) -> Option<Song> {
             .or(value["uri"].as_str())?
             .into(),
         place: 0,
+        by: artist_links(value),
+        album: album(&value["album"]),
     })
 }
 
@@ -977,7 +1197,69 @@ pub fn image_url(images: &Value, wanted: u64) -> Option<String> {
         .map(Into::into)
 }
 
+impl CardList {
+    pub fn can_load(&self) -> bool {
+        !self.loading && !self.failed && !self.done
+    }
+
+    /// Adds a page of an answer from Spotify.
+    fn take(&mut self, cards: &Cards, body: &Value, me: &str) {
+        let page = match cards {
+            Cards::Artists(_) => &body["artists"],
+            Cards::Albums(_) => &body["albums"],
+            Cards::Playlists(_) => &body["playlists"],
+            Cards::By(..) => body,
+        };
+        let items = page["items"].as_array().map_or(&[][..], Vec::as_slice);
+        self.cards.extend(items.iter().filter_map(|v| match cards {
+            Cards::Artists(_) => artist(v).map(Card::Artist),
+            Cards::Albums(_) => album(v).map(Card::Set),
+            Cards::Playlists(_) => set(Kind::Playlists, v, me).map(Card::Set),
+            // On the page of the artist the year says more than the name.
+            Cards::By(..) => album(v).map(|s| {
+                Card::Set(Set {
+                    about: s.detail.clone(),
+                    ..s
+                })
+            }),
+        }));
+        self.next += items.len();
+        let last = !matches!(cards, Cards::By(..)) && self.next + SEARCH_PAGE > SEARCH_LAST;
+        self.done = last || items.is_empty() || page["next"].is_null();
+    }
+}
+
 impl List {
+    /// Adds a page of an answer from Spotify.
+    fn take(&mut self, source: &Source, body: &Value) {
+        let page = match source {
+            Source::Search(_) | Source::Artist { .. } => &body["tracks"],
+            _ => body,
+        };
+        let count = page["items"].as_array().map_or(0, Vec::len);
+        for mut song in songs(page) {
+            song.place += self.next;
+            let wanted = match source {
+                // The history holds a song once per play.
+                Source::Recent => !self.songs.iter().any(|s| s.uri == song.uri),
+                // The search also finds others with a similar name.
+                Source::Artist { id, .. } => song.by.iter().any(|a| a.id == *id),
+                _ => true,
+            };
+            if wanted {
+                self.songs.push(song);
+            }
+        }
+        self.next += count;
+        self.done = match source {
+            Source::Recent | Source::Top | Source::TopYear => true,
+            // Enough for the short list on the page of the artist.
+            Source::Artist { .. } if self.songs.len() >= 10 || self.next >= 30 => true,
+            Source::Search(_) if self.next + SEARCH_PAGE > SEARCH_LAST => true,
+            _ => count == 0 || page["next"].is_null(),
+        };
+    }
+
     /// Takes a song out, and closes the gaps.
     pub fn remove(&mut self, kept: &str) {
         let gone: Vec<_> = self.songs.iter().filter(|s| s.kept == kept).collect();
@@ -1075,8 +1357,88 @@ mod tests {
             profile(&json!({ "id": "x", "display_name": null })).name,
             "x"
         );
-        let page = json!({ "items": [{ "name": "A", "images": [] }, null] });
+        let page = json!({ "items": [{ "id": "a", "name": "A", "images": [] }, null] });
         assert_eq!(artists_of(&page).len(), 1);
+    }
+
+    fn found() -> Value {
+        let artist = json!({ "id": "i", "uri": "spotify:artist:i", "type": "artist", "name": "Queen",
+            "images": [{ "url": "face", "width": 300 }] });
+        let album = json!({ "id": "l", "uri": "spotify:album:l", "type": "album", "name": "LP",
+            "album_type": "single", "release_date": "1975-10-31", "artists": [artist], "images": [] });
+        let mut mine = track("spotify:track:m");
+        mine["artists"] = json!([artist]);
+        mine["album"] = album.clone();
+        json!({
+            "tracks": { "items": [track("spotify:track:o"), mine], "next": "more" },
+            "artists": { "items": [artist], "next": null },
+            "albums": { "items": [album], "next": "more" },
+            "playlists": { "items": [null], "next": null },
+        })
+    }
+
+    #[test]
+    fn reads_search_results() {
+        let mut body = found();
+        let cards = |cards: Cards, body: &Value| {
+            let mut list = CardList::default();
+            list.take(&cards, body, "me");
+            list
+        };
+        let artists = cards(Cards::Artists("q".into()), &body);
+        let Card::Artist(queen) = &artists.cards[0] else {
+            panic!("not an artist")
+        };
+        assert_eq!((queen.id.as_str(), artists.done), ("i", true));
+        let albums = cards(Cards::Albums("q".into()), &body);
+        let Card::Set(single) = &albums.cards[0] else {
+            panic!("not an album")
+        };
+        assert_eq!(
+            (single.about.as_str(), single.detail.as_str(), albums.done),
+            ("Single • Queen", "Single • 1975", false)
+        );
+        assert!(cards(Cards::Playlists("q".into()), &body).cards.is_empty());
+        let by = cards(Cards::By("i".into(), Group::Albums), &body["albums"]);
+        assert!(matches!(&by.cards[0], Card::Set(s) if s.about == "Single • 1975"));
+
+        // Songs of the artist, without others that only sound alike.
+        let mut list = List::default();
+        let source = Source::Artist {
+            id: "i".into(),
+            name: "Queen".into(),
+        };
+        list.take(&source, &body);
+        assert_eq!((list.songs.len(), list.next, list.done), (1, 2, false));
+        assert!(list.songs[0].album.is_some());
+
+        let is_song =
+            |top: Option<Top>, uri: &str| matches!(top, Some(Top::Song(s)) if s.uri == uri);
+        assert!(matches!(
+            top("queen", &body, "me"),
+            Some(Top::Card(Card::Artist(_)))
+        ));
+        assert!(is_song(top("other", &body, "me"), "spotify:track:o"));
+        body["best_match"] = json!({ "items": [body["tracks"]["items"][1]] });
+        body["best_match"]["items"][0]["type"] = "track".into();
+        assert!(is_song(top("queen", &body, "me"), "spotify:track:m"));
+        assert!(top("q", &Value::Null, "me").is_none());
+    }
+
+    #[test]
+    fn search_urls() {
+        let songs = Source::Artist {
+            id: "i".into(),
+            name: "A \"B\" & C".into(),
+        };
+        assert_eq!(
+            songs_url(&songs, 10),
+            format!("{API}/search?q=artist%3A%22A++B++%26+C%22&type=track&limit=10&offset=10")
+        );
+        let singles = Cards::By("i".into(), Group::Singles);
+        assert!(
+            cards_url(&singles, 0).contains("/artists/i/albums?include_groups=single&limit=10")
+        );
     }
 
     #[test]

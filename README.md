@@ -4,7 +4,9 @@ A custom Spotify launcher and player for Windows, made in Rust. It plays music b
 
 ## Features
 
-- Home, search and library: Liked Songs, playlists and albums
+- Home and library: Liked Songs, playlists and albums
+- Search for songs, artists, albums and playlists, with a top result and recent searches
+- Artist pages with popular songs, albums and singles. Click an artist name anywhere to open one
 - Play, pause, next, previous, seek and volume
 - Manage songs and playlists: right-click or "..." (or drag a song) to add, remove, move, queue, create, rename and delete
 - Heart button: add the current song to Liked Songs, also when Spotify picked it
@@ -50,6 +52,8 @@ The Discord app must be running on the same PC. The song disappears from Discord
 | Input | Action |
 | --- | --- |
 | Space | Play or pause |
+| Ctrl+K, Ctrl+L or Ctrl+F | Search |
+| Back button of the mouse | Close the opened page |
 | F11 | Full screen on or off |
 | Esc | Leave full screen |
 | Mouse wheel on the time bar | Skip 5 seconds |

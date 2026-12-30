@@ -8,7 +8,7 @@ use crate::discord::{self, Status};
 use crate::draw::{self, GREEN};
 use crate::glass::Look;
 use crate::lyrics_view::bold;
-use crate::pages::{GAP, card_base, card_cover, card_text, title};
+use crate::pages::{GAP, View, title};
 
 const NEW_ID: &str = "https://discord.com/developers/applications";
 const BUTTON: Color32 = Color32::from_rgb(24, 170, 78);
@@ -39,13 +39,23 @@ impl Launcher {
         }
         if response.on_hover_text("Profile").clicked() {
             self.tab = Tab::Profile;
-            self.open = None;
+            self.open.clear();
         }
     }
 
     /// The picture, or the first letter of the name.
     fn portrait(&mut self, ui: &Ui, rect: Rect, profile: Option<&Profile>) {
         let picture = profile.and_then(|p| p.picture.as_deref());
+        self.round_picture(ui, rect, picture, profile.map(|p| p.name.as_str()));
+    }
+
+    pub fn round_picture(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        picture: Option<&str>,
+        name: Option<&str>,
+    ) {
         if let Some((id, _)) = picture.and_then(|url| self.images.get(url)) {
             egui::Image::new((id, rect.size()))
                 .corner_radius((rect.width() / 2.0) as u8)
@@ -57,7 +67,7 @@ impl Launcher {
             rect.width() / 2.0,
             Color32::from_white_alpha(28),
         );
-        let letter = profile.and_then(|p| p.name.chars().next());
+        let letter = name.and_then(|n| n.chars().next());
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -213,24 +223,11 @@ impl Launcher {
         }
         let heading = "Your top artists this month";
         let picked = self.shelf(ui, heading, artists.len(), |this, ui, rect, i| {
-            let artist = &artists[i];
-            let label = format!("Search songs of {}", artist.name);
-            let clicked = card_base(ui, rect, (heading, i), &label);
-            let picture = card_cover(rect);
-            this.cover(
-                ui,
-                picture,
-                artist.picture.as_deref(),
-                picture.width() / 2.0,
-            );
-            card_text(ui, rect, &artist.name, &format!("Number {}", i + 1), false);
-            clicked.clicked()
+            let about = format!("Number {}", i + 1);
+            this.artist_card(ui, rect, &artists[i], &about, (heading, i))
         });
         if let Some(i) = picked {
-            self.typed = artists[i].name.clone();
-            self.query = self.typed.clone();
-            self.typed_at = None;
-            self.tab = Tab::Search;
+            self.open.push(View::Artist(artists[i].clone()));
         }
     }
 

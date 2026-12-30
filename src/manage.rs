@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Popup, Rect, Response, RichText, Ui, pos2, vec2};
 
 use super::{Launcher, SOFT};
-use crate::api::{Edit, Kind, Request, Set, Shared, Song, Source};
+use crate::api::{Artist, Edit, Kind, Request, Set, Shared, Song, Source};
 use crate::draw::GREEN;
 use crate::lyrics_view::bold;
+use crate::pages::View;
 
 /// How long "Added to ..." stays.
 const NOTICE: Duration = Duration::from_secs(4);
@@ -25,6 +26,7 @@ pub enum Do {
     },
     Edit(Edit),
     Ask(Dialog),
+    Show(View),
     Login,
 }
 
@@ -65,6 +67,7 @@ impl Launcher {
         row: &Response,
         dots: Option<&Response>,
         (uri, title): (&str, &str),
+        (artists, album): (&[Artist], Option<&Set>),
         here: Option<Here<'_>>,
     ) {
         let todo = &mut self.todo;
@@ -91,6 +94,23 @@ impl Launcher {
                 if ui.button(text).clicked() {
                     todo.push(Do::Like(uri.into(), !saved));
                 }
+            }
+            if !artists.is_empty() || album.is_some() {
+                ui.separator();
+            }
+            for artist in artists.iter().take(5) {
+                let text = match artists {
+                    [_] => "Go to artist".into(),
+                    _ => format!("Go to {}", short(&artist.name)),
+                };
+                if ui.button(text).clicked() {
+                    todo.push(Do::Show(View::Artist(artist.clone())));
+                }
+            }
+            if let Some(album) = album
+                && ui.button("Go to album").clicked()
+            {
+                todo.push(Do::Show(View::Set(album.clone())));
             }
             ui.separator();
             if shared.cannot_edit {
@@ -185,14 +205,22 @@ impl Launcher {
         dots: Option<&Response>,
         set: &Set,
     ) {
-        if set.uri.is_none() {
-            return;
-        }
+        let Some(uri) = &set.uri else { return };
+        let in_library = shared.shelves.values().flat_map(|s| &s.sets);
+        let in_library = in_library.into_iter().any(|s| s.source == set.source);
         let todo = &mut self.todo;
         menu(row, dots, |ui| {
             let album = matches!(set.source, Source::Album(_));
             if (album && shared.cannot_save) || (!album && shared.cannot_edit) {
                 login(ui, "Log in again to change your library", todo);
+                return;
+            }
+            // Found by a search, so it may not be in the library yet.
+            if !set.owned && !in_library && shared.saved.get(uri) != Some(&Some(true)) {
+                todo.push(Do::CheckSaved(uri.clone()));
+                if ui.button("Add to library").clicked() {
+                    todo.push(Do::Like(uri.clone(), true));
+                }
                 return;
             }
             if let (true, Source::Playlist(id)) = (set.owned, &set.source) {
@@ -212,7 +240,7 @@ impl Launcher {
     }
 
     /// Does what was picked in the menus.
-    pub fn work(&mut self) {
+    pub fn work(&mut self, ctx: &egui::Context) {
         for task in std::mem::take(&mut self.todo) {
             match task {
                 Do::CheckSaved(uri) => {
@@ -234,6 +262,7 @@ impl Launcher {
                     self.dialog = Some(dialog);
                     self.dialog_opened = true;
                 }
+                Do::Show(view) => self.show_view(ctx, view),
                 Do::Login => self.ask(Request::Login),
             }
         }
@@ -457,9 +486,8 @@ impl Launcher {
                 self.edit(Edit::Rename { id, name });
             }
             Dialog::Delete(set) => {
-                if self.open.as_ref().is_some_and(|o| o.source == set.source) {
-                    self.open = None;
-                }
+                self.open
+                    .retain(|o| !matches!(o, View::Set(s) if s.source == set.source));
                 self.edit(Edit::Delete(set));
             }
         }

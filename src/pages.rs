@@ -6,7 +6,7 @@ use std::sync::MutexGuard;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 
 use super::{Launcher, ROW, SOFT, note, one_line, queue_around, song_row};
-use crate::api::{Kind, Play, Request, Set, Shared, Song, Source};
+use crate::api::{Artist, Kind, Play, Request, Set, Shared, Song, Source};
 use crate::draw::{self, GREEN};
 use crate::glass::Look;
 use crate::lyrics_view::bold;
@@ -24,9 +24,17 @@ pub enum Filter {
     Albums,
 }
 
+/// A page on top of a tab.
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Set(Set),
+    Artist(Artist),
+}
+
 /// What a click on a page asks for. Done after the page is drawn.
+#[derive(Debug)]
 pub enum Action {
-    Open(Set),
+    Open(View),
     Play(Play),
     Login,
 }
@@ -40,13 +48,15 @@ pub fn liked_songs() -> Set {
         cover: None,
         owned: false,
         editable: false,
+        by: Vec::new(),
+        detail: String::new(),
     }
 }
 
 impl Launcher {
     pub fn act(&mut self, action: Option<Action>) {
         match action {
-            Some(Action::Open(set)) => self.open = Some(set),
+            Some(Action::Open(view)) => self.open.push(view),
             Some(Action::Play(what)) => self.play(what),
             Some(Action::Login) => self.ask(Request::Login),
             None => {}
@@ -171,7 +181,7 @@ impl Launcher {
                 );
                 self.set_menu(shared, &response, None, set);
                 if response.clicked() {
-                    action = Some(Action::Open(set.clone()));
+                    action = Some(Action::Open(View::Set(set.clone())));
                 }
             }
             ui.add_space(8.0);
@@ -195,7 +205,9 @@ impl Launcher {
             let now = this.playing.as_ref().is_some_and(|p| p.is(&song.uri));
             let label = format!("Play {}, {}", song.title, song.artist);
             let response = card_base(ui, rect, (title, i), &label);
-            this.song_menu(shared, &response, None, (&song.kept, &song.title), None);
+            let about = (song.kept.as_str(), song.title.as_str());
+            let to = (&song.by[..], song.album.as_ref());
+            this.song_menu(shared, &response, None, about, to, None);
             this.cover(ui, card_cover(rect), song.cover.as_deref(), 12.0);
             card_text(ui, rect, &song.title, &song.artist, now);
             response.clicked()
@@ -218,7 +230,7 @@ impl Launcher {
         let picked = self.shelf(ui, title, sets.len(), |this, ui, rect, i| {
             this.set_card(ui, shared, rect, &sets[i], (title, i))
         })?;
-        Some(Action::Open(sets[picked].clone()))
+        Some(Action::Open(View::Set(sets[picked].clone())))
     }
 
     /// One row of cards, with arrows to move it. Returns the clicked card.
@@ -337,30 +349,13 @@ impl Launcher {
             }
         }
 
-        const COLUMNS: usize = 4;
-        let width = ui.available_width() - 8.0;
-        let size = card_size(width, COLUMNS);
-        let rows = sets.len().div_ceil(COLUMNS);
-        let mut near_end = rows == 0;
-        egui::ScrollArea::vertical()
-            .id_salt(("library", self.filter as u8))
-            .auto_shrink(false)
-            .show_rows(ui, size.y + GAP, rows, |ui, shown| {
-                near_end |= shown.end + 1 >= rows;
-                for row in shown {
-                    let (line, _) =
-                        ui.allocate_exact_size(vec2(width, size.y + GAP), Sense::hover());
-                    for column in 0..COLUMNS {
-                        let i = row * COLUMNS + column;
-                        let Some(set) = sets.get(i) else { break };
-                        let x = line.left() + column as f32 * (size.x + GAP);
-                        let rect = Rect::from_min_size(pos2(x, line.top()), size);
-                        if self.set_card(ui, &shared, rect, set, ("library", i)) {
-                            action = Some(Action::Open(set.clone()));
-                        }
-                    }
-                }
-            });
+        let salt = ("library", self.filter as u8);
+        let (picked, near_end) = self.grid(ui, salt, sets.len(), |this, ui, rect, i| {
+            this.set_card(ui, &shared, rect, &sets[i], ("library", i))
+        });
+        if let Some(i) = picked {
+            action = Some(Action::Open(View::Set(sets[i].clone())));
+        }
         // One kind after the other, so the order does not jump.
         if near_end {
             let next = kinds
@@ -373,6 +368,40 @@ impl Launcher {
         self.retry_sets(ui, &mut shared, kinds);
         drop(shared);
         self.act(action);
+    }
+
+    /// Cards in rows, only drawn when in view. Gives the clicked card, and whether the end is near.
+    pub fn grid(
+        &mut self,
+        ui: &mut Ui,
+        salt: impl std::hash::Hash + std::fmt::Debug,
+        count: usize,
+        mut card: impl FnMut(&mut Self, &mut Ui, Rect, usize) -> bool,
+    ) -> (Option<usize>, bool) {
+        const COLUMNS: usize = 4;
+        let width = ui.available_width() - 8.0;
+        let size = card_size(width, COLUMNS);
+        let rows = count.div_ceil(COLUMNS);
+        let mut near_end = rows == 0;
+        let mut picked = None;
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink(false)
+            .show_rows(ui, size.y + GAP, rows, |ui, shown| {
+                near_end |= shown.end + 1 >= rows;
+                for row in shown {
+                    let (line, _) =
+                        ui.allocate_exact_size(vec2(width, size.y + GAP), Sense::hover());
+                    for i in (row * COLUMNS..count).take(COLUMNS) {
+                        let x = line.left() + (i % COLUMNS) as f32 * (size.x + GAP);
+                        let rect = Rect::from_min_size(pos2(x, line.top()), size);
+                        if card(self, ui, rect, i) {
+                            picked = Some(i);
+                        }
+                    }
+                }
+            });
+        (picked, near_end)
     }
 
     fn retry_sets(&self, ui: &mut Ui, shared: &mut MutexGuard<'_, Shared>, kinds: &[Kind]) {
@@ -404,11 +433,8 @@ impl Launcher {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let width = ui.available_width() - 8.0;
         let (head, _) = ui.allocate_exact_size(vec2(width, 84.0), Sense::hover());
-        let back_at = pos2(head.left() + 17.0, head.center().y);
-        if draw::button(ui, &self.glass, "Back", back_at, 16.0, true, |p, c, col| {
-            draw::chevron(p, c, col, -1.0)
-        }) {
-            self.open = None;
+        if self.back_button(ui, pos2(head.left() + 17.0, head.center().y)) {
+            self.open.pop();
         }
         let cover = Rect::from_min_size(head.min + vec2(46.0, 2.0), Vec2::splat(80.0));
         self.set_cover(ui, cover, set, 14.0);
@@ -431,28 +457,19 @@ impl Launcher {
         }
         let set = &fresh;
         title(ui, &set.title, 20.0, pos2(left, head.top() + 16.0), room);
-        one_line(
-            ui,
-            &set.about,
-            13.0,
-            SOFT,
-            pos2(left, head.top() + 46.0),
-            room,
-        );
+        let at = pos2(left, head.top() + 46.0);
+        if set.by.is_empty() {
+            one_line(ui, &set.about, 13.0, SOFT, at, room);
+        } else {
+            let id = ui.scope_id().with("artists of the album");
+            if let Some(artist) = draw::artist_links(ui, id, &set.by, 13.0, at, room) {
+                self.open.push(View::Artist(artist));
+            }
+            one_line(ui, &set.detail, 12.0, SOFT, at + vec2(0.0, 18.0), room);
+        }
 
         let play_at = pos2(head.right() - 28.0, head.center().y);
-        let rect = Rect::from_center_size(play_at, Vec2::splat(48.0));
-        let response = ui.interact(rect, ui.scope_id().with("play all"), Sense::click());
-        name(&response, "Play all");
-        let glow = if response.hovered() || response.has_focus() {
-            0.8
-        } else {
-            0.0
-        };
-        self.glass
-            .draw(ui.painter(), rect.expand(glow), Look::coloured(GREEN, glow));
-        draw::play_pause(ui.painter(), play_at, Color32::BLACK, false);
-        if response.on_hover_text("Play all").clicked() {
+        if self.play_button(ui, "Play all", play_at) {
             let first = self.shared.lock().unwrap();
             let songs = first.lists.get(&set.source).map_or(&[][..], |l| &l.songs);
             let what = match &set.uri {
@@ -473,6 +490,58 @@ impl Launcher {
         }
         ui.add_space(8.0);
         self.song_list(ui, &set.source, set.uri.as_deref(), set.cover.as_deref());
+    }
+
+    pub fn back_button(&self, ui: &mut Ui, at: egui::Pos2) -> bool {
+        draw::button(ui, &self.glass, "Back", at, 16.0, true, |p, c, col| {
+            draw::chevron(p, c, col, -1.0)
+        })
+    }
+
+    /// The round green one.
+    pub fn play_button(&self, ui: &mut Ui, label: &str, at: egui::Pos2) -> bool {
+        let rect = Rect::from_center_size(at, Vec2::splat(48.0));
+        let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
+        name(&response, label);
+        let glow = if response.hovered() || response.has_focus() {
+            0.8
+        } else {
+            0.0
+        };
+        self.glass
+            .draw(ui.painter(), rect.expand(glow), Look::coloured(GREEN, glow));
+        draw::play_pause(ui.painter(), at, Color32::BLACK, false);
+        response.on_hover_text(label).clicked()
+    }
+
+    /// The first songs of a list, for pages that show other things too.
+    pub fn brief_songs(
+        &mut self,
+        ui: &mut Ui,
+        shared: &Shared,
+        source: &Source,
+        most: usize,
+    ) -> Option<Action> {
+        let songs = &shared.lists.get(source)?.songs;
+        let mut action = None;
+        for (i, song) in songs.iter().enumerate().take(most) {
+            let now = self.playing.as_ref().is_some_and(|p| p.is(&song.uri));
+            let image = song.thumb.as_deref().and_then(|url| self.images.get(url));
+            let hit = song_row(ui, song, now, image.map(|(id, _)| id), false);
+            if hit.play {
+                if matches!(source, Source::Search(_)) {
+                    self.remember_song(song);
+                }
+                action = Some(Action::Play(from_song(source, songs, i, None)));
+            }
+            if let Some(artist) = hit.artist {
+                action = Some(Action::Open(View::Artist(artist)));
+            }
+            let about = (song.kept.as_str(), song.title.as_str());
+            let to = (&song.by[..], song.album.as_ref());
+            self.song_menu(shared, &hit.row, Some(&hit.dots), about, to, None);
+        }
+        action
     }
 
     /// `whole` is the playlist or album, so Next goes on past the loaded songs.
@@ -496,6 +565,7 @@ impl Launcher {
         let count = list.songs.len();
         let extra = usize::from(!list.done);
         let mut picked: Option<Play> = None;
+        let mut artist = None;
         let mut near_end = count == 0;
         ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical()
@@ -516,17 +586,22 @@ impl Launcher {
                     let now = self.playing.as_ref().is_some_and(|p| p.is(&song.uri));
                     let image = song.thumb.as_deref().or(cover);
                     let image = image.and_then(|url| self.images.get(url));
-                    let (play, row, dots) =
-                        song_row(ui, song, now, image.map(|(id, _)| id), editable);
-                    shown.push((i, row.rect));
-                    if row.drag_started_by(egui::PointerButton::Primary) {
+                    let hit = song_row(ui, song, now, image.map(|(id, _)| id), editable);
+                    shown.push((i, hit.row.rect));
+                    if hit.artist.is_some() {
+                        artist = hit.artist;
+                    }
+                    if hit.row.drag_started_by(egui::PointerButton::Primary) {
                         self.dragged = Some(Dragged {
                             source: source.clone(),
                             place: song.place,
                             title: song.title.clone(),
                         });
                     }
-                    if play {
+                    if hit.play {
+                        if matches!(source, Source::Search(_)) {
+                            self.remember_song(song);
+                        }
                         picked = Some(from_song(source, &list.songs, i, whole));
                     }
                     let here = match source {
@@ -539,7 +614,8 @@ impl Launcher {
                         _ => None,
                     };
                     let about = (song.kept.as_str(), song.title.as_str());
-                    self.song_menu(view, &row, Some(&dots), about, here);
+                    let to = (&song.by[..], song.album.as_ref());
+                    self.song_menu(view, &hit.row, Some(&hit.dots), about, to, here);
                 }
                 self.drag_song(ui, source, &list.songs, &shown);
             });
@@ -556,9 +632,12 @@ impl Launcher {
         if let Some(what) = picked {
             self.play(what);
         }
+        if let Some(artist) = artist {
+            self.open.push(View::Artist(artist));
+        }
     }
 
-    fn set_card(
+    pub fn set_card(
         &mut self,
         ui: &mut Ui,
         shared: &Shared,
@@ -615,7 +694,7 @@ fn from_song(source: &Source, songs: &[Song], picked: usize, whole: Option<&str>
     }
 }
 
-fn keep(action: &mut Option<Action>, new: Option<Action>) {
+pub fn keep(action: &mut Option<Action>, new: Option<Action>) {
     if new.is_some() {
         *action = new;
     }
@@ -688,14 +767,8 @@ mod tests {
     fn search_plays_only_the_picked_song() {
         let songs = ["a", "b", "c"].map(|uri| Song {
             uri: uri.into(),
-            title: String::new(),
-            artist: String::new(),
-            length: std::time::Duration::ZERO,
-            thumb: None,
             playable: true,
-            cover: None,
-            kept: uri.into(),
-            place: 0,
+            ..Default::default()
         });
         let play = |source| from_song(&source, &songs, 1, None);
         let expect = |uris: &[&str], position| Play::Songs {

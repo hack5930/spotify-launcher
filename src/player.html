@@ -25,6 +25,8 @@ function connectPlayer(volume) {
       title: t.name,
       artist: t.artists.map((a) => a.name).join(", "),
       firstArtist: t.artists[0] ? t.artists[0].name : "",
+      artists: t.artists.map((a) => ({ name: a.name, uri: a.uri })),
+      album: { name: t.album.name, uri: t.album.uri, images: t.album.images },
       images: t.album.images,
       paused: s.paused,
       position: s.position,

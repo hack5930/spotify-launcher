@@ -3,6 +3,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use crate::api::{Artist, Set};
 use eframe::egui;
 use serde_json::Value;
 use wry::dpi::{LogicalPosition, LogicalSize};
@@ -15,6 +16,9 @@ pub struct Playing {
     pub title: String,
     pub artist: String,
     pub first_artist: String,
+    /// To open their pages. Empty for SoundCloud.
+    pub by: Vec<Artist>,
+    pub album: Option<Set>,
     pub cover: Option<String>,
     pub paused: bool,
     pub repeat_one: bool,
@@ -55,7 +59,7 @@ pub enum Event {
     NeedsToken,
     Ready(String),
     NotReady,
-    State(Option<Playing>),
+    State(Option<Box<Playing>>),
     Error(String),
 }
 
@@ -151,7 +155,7 @@ fn parse(text: &str) -> Option<Event> {
         "ready" => Event::Ready(value.as_str()?.into()),
         "not_ready" => Event::NotReady,
         "error" => Event::Error(value.as_str()?.into()),
-        "state" => Event::State(playing(value)),
+        "state" => Event::State(playing(value).map(Box::new)),
         _ => return None,
     })
 }
@@ -164,6 +168,8 @@ pub fn playing(value: &Value) -> Option<Playing> {
         title: value["title"].as_str()?.into(),
         artist: value["artist"].as_str().unwrap_or("").into(),
         first_artist: value["firstArtist"].as_str().unwrap_or("").into(),
+        by: crate::api::artist_links(value),
+        album: crate::api::album(&value["album"]),
         cover: crate::api::image_url(&value["images"], 640),
         paused: value["paused"].as_bool().unwrap_or(true),
         repeat_one: value["repeatMode"].as_u64() == Some(2),
