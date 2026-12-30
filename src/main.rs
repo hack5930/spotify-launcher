@@ -181,6 +181,8 @@ struct Launcher {
     /// Picked in a menu, done after drawing.
     todo: Vec<manage::Do>,
     dialog: Option<manage::Dialog>,
+    /// A song on its way to a new place in its playlist.
+    dragged: Option<manage::Dragged>,
     /// Just opened, so its text wants the keyboard.
     dialog_opened: bool,
     /// Problems that stay, such as a second copy of the program.
@@ -242,6 +244,7 @@ impl Launcher {
             discord_typed: String::new(),
             todo: Vec::new(),
             dialog: None,
+            dragged: None,
             dialog_opened: false,
             broken,
         }
@@ -1174,9 +1177,15 @@ fn song_row(
     song: &Song,
     now: bool,
     image: Option<egui::TextureId>,
+    can_drag: bool,
 ) -> (bool, egui::Response, egui::Response) {
     let size = vec2(ui.available_width() - 8.0, ROW);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let sense = if can_drag {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     let name = format!("{}, {}", song.title, song.artist);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, song.playable, &name));
     let dots_at = pos2(rect.right() - 18.0, rect.center().y);

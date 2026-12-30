@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Popup, Response, RichText, Ui, vec2};
+use eframe::egui::{self, Color32, Popup, Rect, Response, RichText, Ui, pos2, vec2};
 
 use super::{Launcher, SOFT};
 use crate::api::{Edit, Kind, Request, Set, Shared, Song, Source};
@@ -40,6 +40,13 @@ pub enum Dialog {
     },
     /// Delete an own playlist, or take a playlist or album out of the library.
     Delete(Set),
+}
+
+pub struct Dragged {
+    pub source: Source,
+    /// Its place at Spotify when the drag began.
+    pub place: usize,
+    pub title: String,
 }
 
 /// A song inside a playlist the user may change.
@@ -229,6 +236,8 @@ impl Launcher {
                         self.ask(Request::Queue { device, uri, title });
                     }
                 }
+                // More songs of this list are on their way. Changing it now would mix up places.
+                Do::Edit(edit) if self.list_is_loading(&edit) => self.todo.push(Do::Edit(edit)),
                 Do::Edit(edit) => self.edit(edit),
                 Do::Ask(dialog) => {
                     self.dialog = Some(dialog);
@@ -237,6 +246,104 @@ impl Launcher {
                 Do::Login => self.ask(Request::Login),
             }
         }
+    }
+
+    fn list_is_loading(&self, edit: &Edit) -> bool {
+        let (Edit::Move { id, .. } | Edit::Remove { id, .. }) = edit else {
+            return false;
+        };
+        let shared = self.shared.lock().unwrap();
+        let list = shared.lists.get(&Source::Playlist(id.clone()));
+        list.is_some_and(|l| l.loading)
+    }
+
+    /// Shows where the dragged song would land, and moves it there on release.
+    /// `shown` holds the songs on the screen, with their rows.
+    pub fn drag_song(&mut self, ui: &Ui, source: &Source, songs: &[Song], shown: &[(usize, Rect)]) {
+        let Some(dragged) = self.dragged.as_ref().filter(|d| d.source == *source) else {
+            return;
+        };
+        let (down, released, stop, at) = ui.input(|i| {
+            let p = &i.pointer;
+            let stop = i.key_pressed(egui::Key::Escape);
+            (p.primary_down(), p.primary_released(), stop, p.latest_pos())
+        });
+        let (Some(at), Source::Playlist(id)) = (at, source) else {
+            self.dragged = None;
+            return;
+        };
+        if stop || !(down || released) {
+            self.dragged = None;
+            return;
+        }
+        // The clip area is as wide as the window, so the width comes from the rows.
+        let mut view = ui.clip_rect();
+        if let Some((_, row)) = shown.first() {
+            view = view.intersect(Rect::everything_right_of(row.left()));
+            view = view.intersect(Rect::everything_left_of(row.right()));
+        }
+        // Outside of the list the song stays where it is.
+        let inside = view.expand2(vec2(20.0, 40.0)).contains(at);
+        let gap = gap_at(at.y.clamp(view.top(), view.bottom()), shown).filter(|_| inside);
+        let before = gap.map(|gap| match songs.get(gap) {
+            Some(song) => song.place,
+            None => songs.last().map_or(0, |s| s.place + 1),
+        });
+        // Next to itself is no move.
+        let own = songs.iter().position(|s| s.place == dragged.place);
+        let moves = own.is_some_and(|own| gap.is_some_and(|gap| gap != own && gap != own + 1));
+        if released {
+            if let Some(before) = before.filter(|_| moves) {
+                self.todo.push(Do::Edit(Edit::Move {
+                    id: id.clone(),
+                    from: dragged.place,
+                    before,
+                }));
+            }
+            self.dragged = None;
+            return;
+        }
+
+        // Near the edges the list scrolls by itself, faster closer to the edge.
+        const EDGE: f32 = 44.0;
+        let up = (view.top() + EDGE - at.y).clamp(0.0, EDGE);
+        let below = (at.y - view.bottom() + EDGE).clamp(0.0, EDGE);
+        if inside && up != below {
+            let speed = (up - below) / EDGE * 700.0;
+            let step = speed * ui.input(|i| i.stable_dt).min(0.05);
+            ui.scroll_with_delta_animation(vec2(0.0, step), egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
+
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some((_, row)) = shown.iter().find(|(i, _)| Some(*i) == own) {
+            ui.painter()
+                .rect_filled(*row, 16.0, Color32::from_black_alpha(90));
+        }
+        if let (Some(gap), true) = (gap, moves) {
+            let above = shown.iter().find(|(i, _)| *i == gap).map(|(_, r)| r.top());
+            let y = above.or(shown.last().map(|(_, r)| r.bottom() + 2.0));
+            if let (Some(y), Some((_, row))) = (y, shown.first()) {
+                let y = (y - 1.0).clamp(view.top() + 2.0, view.bottom() - 2.0);
+                let line = [pos2(row.left() + 8.0, y), pos2(row.right() - 8.0, y)];
+                ui.painter()
+                    .line_segment(line, egui::Stroke::new(2.5, GREEN));
+                ui.painter().circle_filled(line[0], 4.0, GREEN);
+            }
+        }
+        // The title follows the mouse, above everything else.
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragged song"));
+        let painter = ui.ctx().layer_painter(layer);
+        let text = painter.layout_no_wrap(short(&dragged.title), bold(13.0), Color32::WHITE);
+        let label = Rect::from_min_size(at + vec2(14.0, 8.0), text.size() + vec2(24.0, 14.0));
+        painter.rect_filled(label, 12.0, Color32::from_rgb(34, 38, 44));
+        painter.rect_stroke(
+            label,
+            12.0,
+            egui::Stroke::new(1.0, Color32::from_white_alpha(70)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(label.min + vec2(12.0, 7.0), text, Color32::WHITE);
     }
 
     pub fn like(&self, uri: &str, on: bool) {
@@ -431,6 +538,12 @@ fn style(ui: &mut Ui) {
     }
 }
 
+/// The gap between songs that is closest to this height: 0 is before the first song.
+fn gap_at(y: f32, shown: &[(usize, Rect)]) -> Option<usize> {
+    let below = shown.iter().find(|(_, row)| y < row.center().y);
+    below.map(|(i, _)| *i).or(shown.last().map(|(i, _)| i + 1))
+}
+
 fn login(ui: &mut Ui, text: &str, todo: &mut Vec<Do>) {
     if ui.button(text).clicked() {
         todo.push(Do::Login);
@@ -444,4 +557,22 @@ fn short(text: &str) -> String {
     }
     let start: String = text.chars().take(MOST - 1).collect();
     format!("{}…", start.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_gap() {
+        // Songs 4 to 6 are on the screen, 50 points each.
+        let row = |i: usize| {
+            let top = (i - 4) as f32 * 50.0;
+            (i, Rect::from_min_size(pos2(0.0, top), vec2(100.0, 50.0)))
+        };
+        let shown = [row(4), row(5), row(6)];
+        let gaps = [0.0, 24.0, 26.0, 74.0, 76.0, 126.0, 500.0].map(|y| gap_at(y, &shown));
+        assert_eq!(gaps, [4, 4, 5, 5, 6, 7, 7].map(Some));
+        assert_eq!(gap_at(10.0, &[]), None);
+    }
 }

@@ -10,7 +10,7 @@ use crate::api::{Kind, Play, Request, Set, Shared, Song, Source};
 use crate::draw::{self, GREEN};
 use crate::glass::Look;
 use crate::lyrics_view::bold;
-use crate::manage::{Dialog, Do, Here};
+use crate::manage::{Dialog, Do, Dragged, Here};
 
 pub const GAP: f32 = 12.0;
 /// Text below the cover of a card.
@@ -503,6 +503,7 @@ impl Launcher {
             .auto_shrink(false)
             .show_rows(ui, ROW, count + extra, |ui, rows| {
                 near_end |= rows.end + 5 >= count;
+                let mut shown = Vec::new();
                 for i in rows {
                     let Some(song) = list.songs.get(i) else {
                         if list.failed {
@@ -515,7 +516,16 @@ impl Launcher {
                     let now = self.playing.as_ref().is_some_and(|p| p.is(&song.uri));
                     let image = song.thumb.as_deref().or(cover);
                     let image = image.and_then(|url| self.images.get(url));
-                    let (play, row, dots) = song_row(ui, song, now, image.map(|(id, _)| id));
+                    let (play, row, dots) =
+                        song_row(ui, song, now, image.map(|(id, _)| id), editable);
+                    shown.push((i, row.rect));
+                    if row.drag_started_by(egui::PointerButton::Primary) {
+                        self.dragged = Some(Dragged {
+                            source: source.clone(),
+                            place: song.place,
+                            title: song.title.clone(),
+                        });
+                    }
                     if play {
                         picked = Some(from_song(source, &list.songs, i, whole));
                     }
@@ -531,6 +541,7 @@ impl Launcher {
                     let about = (song.kept.as_str(), song.title.as_str());
                     self.song_menu(view, &row, Some(&dots), about, here);
                 }
+                self.drag_song(ui, source, &list.songs, &shown);
             });
         if count == 0 && list.done {
             note(ui, "No songs here");
