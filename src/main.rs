@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod cloud;
 mod discord;
 mod draw;
 mod glass;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use api::{Login, Play, Request, Set, Shared, Song, Source};
+use cloud::Cloud;
 use discord::{Activity, Discord};
 use draw::{GREEN, button, clock};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Vec2, pos2, vec2};
@@ -39,6 +41,8 @@ const CARD_OVER: f32 = 50.0;
 /// Height of our own window bar.
 const BAR: f32 = 48.0;
 const ROW: f32 = 52.0;
+/// Width of the bar with the tabs.
+const TABS: f32 = 350.0;
 /// Search starts by itself after this pause in typing.
 const TYPING_PAUSE: Duration = Duration::from_millis(600);
 /// One notch of the mouse wheel on the time bar, in seconds.
@@ -87,7 +91,55 @@ enum Tab {
     Search,
     Library,
     Lyrics,
+    SoundCloud,
     Profile,
+}
+
+/// Goes to Spotify or SoundCloud, whichever is on the player card.
+#[derive(Clone, Copy)]
+enum Command {
+    Toggle,
+    Next,
+    Previous,
+    Seek(Duration),
+}
+
+/// Who made the last sound. When one starts, the other gets paused.
+#[derive(Default)]
+struct Turn {
+    on_cloud: bool,
+    spotify_plays: bool,
+    cloud_plays: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Heard {
+    /// Show this on the player card.
+    Show,
+    /// Show it, and pause the other one.
+    TakeOver,
+    /// The other one is on the player card.
+    Ignore,
+}
+
+impl Turn {
+    fn hear(&mut self, cloud: bool, plays: bool) -> Heard {
+        let before = if cloud {
+            &mut self.cloud_plays
+        } else {
+            &mut self.spotify_plays
+        };
+        // Late reports from the one that was just told to pause do not count as a start.
+        let started = !std::mem::replace(before, plays) && plays;
+        if self.on_cloud == cloud {
+            Heard::Show
+        } else if started {
+            self.on_cloud = cloud;
+            Heard::TakeOver
+        } else {
+            Heard::Ignore
+        }
+    }
 }
 
 struct Launcher {
@@ -100,6 +152,9 @@ struct Launcher {
     drift: f32,
     full_screen: bool,
     player: Option<Player>,
+    /// Starts when its tab is opened the first time.
+    cloud: Option<Cloud>,
+    turn: Turn,
     page_loaded: bool,
     connected: bool,
     device: Option<String>,
@@ -155,6 +210,8 @@ impl Launcher {
             drift: 0.0,
             full_screen: false,
             player,
+            cloud: None,
+            turn: Turn::default(),
             page_loaded: false,
             connected: false,
             device: None,
@@ -201,6 +258,16 @@ impl Launcher {
                 }
                 Event::NotReady => self.device = None,
                 Event::State(playing) => {
+                    let plays = playing.as_ref().is_some_and(|p| !p.paused);
+                    match self.turn.hear(false, plays) {
+                        Heard::Show => {}
+                        Heard::Ignore => continue,
+                        Heard::TakeOver => {
+                            if let Some(cloud) = &self.cloud {
+                                cloud.pause();
+                            }
+                        }
+                    }
                     let uri = |p: &Option<Playing>| {
                         let p = p.as_ref()?;
                         p.library_uri().map(str::to_owned)
@@ -219,7 +286,35 @@ impl Launcher {
         }
     }
 
+    /// Starts the SoundCloud tab when needed, and reads what plays there.
+    fn read_cloud(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.tab == Tab::SoundCloud && self.cloud.is_none() && self.broken.is_none() {
+            let volume = if self.muted { 0.0 } else { self.volume };
+            match Cloud::new(frame, ctx, volume) {
+                Ok(cloud) => self.cloud = Some(cloud),
+                Err(e) => self.broken = Some(format!("SoundCloud did not start: {e}")),
+            }
+        }
+        let Some(cloud) = &self.cloud else { return };
+        for playing in cloud.states.try_iter() {
+            match self.turn.hear(true, !playing.paused) {
+                Heard::Show => {}
+                Heard::Ignore => continue,
+                Heard::TakeOver => {
+                    // Spotify answers with an error when it has nothing to pause.
+                    if let Some(player) = self.player.as_ref().filter(|_| self.turn.spotify_plays) {
+                        player.pause();
+                    }
+                }
+            }
+            self.playing = Some(playing);
+        }
+    }
+
     fn play(&mut self, what: Play) {
+        if let Some(cloud) = &self.cloud {
+            cloud.pause();
+        }
         match &self.device {
             Some(device) => self.ask(Request::Play {
                 device: device.clone(),
@@ -232,6 +327,9 @@ impl Launcher {
     fn send_volume(&self) {
         if let Some(p) = &self.player {
             p.set_volume(if self.muted { 0.0 } else { self.volume });
+        }
+        if let Some(c) = &self.cloud {
+            c.set_volume(if self.muted { 0.0 } else { self.volume });
         }
     }
 
@@ -298,21 +396,23 @@ impl Launcher {
             draw::full_screen(p, c, col, inward)
         });
         self.heart_button(ui, pos2(line(0.0, 0.0).left() + 15.0, middle.y));
-        if let Some(player) = &self.player {
-            if back {
-                player.previous();
-            }
-            if toggle {
-                player.toggle();
-            }
-            if next {
-                player.next();
+        for (pressed, command) in [
+            (back, Command::Previous),
+            (toggle, Command::Toggle),
+            (next, Command::Next),
+        ] {
+            if pressed {
+                self.send(command);
             }
         }
         if resize {
             self.set_full_screen(ui.ctx(), !self.full_screen);
         }
         self.volume_row(ui, line(172.0, 30.0));
+    }
+
+    fn send(&self, command: Command) {
+        send(self.turn.on_cloud, &self.player, &self.cloud, command);
     }
 
     /// Adds the current song to Liked Songs, or removes it. Also for songs Spotify picked itself.
@@ -425,12 +525,8 @@ impl Launcher {
         }
         // Space must still type in the search box and press focused buttons.
         let free = ctx.memory(|m| m.focused().is_none());
-        if free
-            && self.playing.is_some()
-            && ctx.input(|i| i.key_pressed(egui::Key::Space))
-            && let Some(player) = &self.player
-        {
-            player.toggle();
+        if free && self.playing.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.send(Command::Toggle);
         }
     }
 
@@ -443,7 +539,7 @@ impl Launcher {
             pos2(full.left() + full.width() * 0.25, full.center().y),
             vec2(side, side + below),
         );
-        self.scene(ui, full, area);
+        self.scene(ui, full, Some(area));
         self.player_controls(ui, area);
         let words = Rect::from_min_max(
             pos2(full.left() + full.width() * 0.48, full.top() + 30.0),
@@ -453,7 +549,7 @@ impl Launcher {
     }
 
     /// Draws the moving background and the cover. Everything else is glass on top.
-    fn scene(&mut self, ui: &egui::Ui, full: Rect, area: Rect) {
+    fn scene(&mut self, ui: &egui::Ui, full: Rect, area: Option<Rect>) {
         let playing = self.playing.as_ref().is_some_and(|p| !p.paused);
         if playing {
             // Its own clock, so the background rests while paused.
@@ -471,17 +567,11 @@ impl Launcher {
         } else {
             0.45
         };
-        let cover = Rect::from_min_size(area.min, Vec2::splat(area.width()));
+        let cover = area.map(|a| Rect::from_min_size(a.min, Vec2::splat(a.width())));
         let painter = ui.painter();
-        self.glass.begin(
-            painter,
-            full,
-            self.drift,
-            Some(cover),
-            layers.clone(),
-            shade,
-        );
-        if layers.is_none() {
+        self.glass
+            .begin(painter, full, self.drift, cover, layers.clone(), shade);
+        if let Some(cover) = cover.filter(|_| layers.is_none()) {
             self.glass.draw(painter, cover, Look::panel(22.0));
             draw::draw_note(ui, cover.center() - vec2(0.0, CARD_OVER / 2.0));
         }
@@ -513,9 +603,12 @@ impl Launcher {
             .show(ui, area, size, &p.uri, &lyrics, p.position());
         match action {
             Some(Action::Seek(to)) => {
-                if let Some(player) = &self.player {
-                    player.seek(to);
-                }
+                send(
+                    self.turn.on_cloud,
+                    &self.player,
+                    &self.cloud,
+                    Command::Seek(to),
+                );
             }
             Some(Action::Retry) => {
                 let uri = p.uri.clone();
@@ -543,11 +636,14 @@ impl Launcher {
             Sense::click_and_drag(),
         );
         // The song only jumps on release, so the sound does not stutter while sliding.
-        if let Some(part) = draw::scrub(&response, bar, &p.uri, &mut self.seeking)
-            && let Some(player) = &self.player
-        {
+        if let Some(part) = draw::scrub(&response, bar, &p.uri, &mut self.seeking) {
             let to = p.length.mul_f32(part);
-            player.seek(to);
+            send(
+                self.turn.on_cloud,
+                &self.player,
+                &self.cloud,
+                Command::Seek(to),
+            );
             p.moved_to(to);
         }
         if self.seeking.is_some() || self.wheeled.as_ref().is_some_and(|w| w.0 != p.uri) {
@@ -565,10 +661,13 @@ impl Launcher {
         if let Some((_, to, at)) = &self.wheeled {
             let left = WHEEL_PAUSE.saturating_sub(at.elapsed());
             if left.is_zero() {
-                if let Some(player) = &self.player {
-                    player.seek(*to);
-                    p.moved_to(*to);
-                }
+                send(
+                    self.turn.on_cloud,
+                    &self.player,
+                    &self.cloud,
+                    Command::Seek(*to),
+                );
+                p.moved_to(*to);
                 self.wheeled = None;
             } else {
                 ui.ctx().request_repaint_after(left);
@@ -695,15 +794,19 @@ impl Launcher {
     fn library_panel(&mut self, ui: &mut egui::Ui) {
         let area = ui.max_rect();
         let bar = Rect::from_min_size(area.min, vec2(area.width(), 40.0));
-        self.tabs(ui, Rect::from_min_size(bar.min, vec2(282.0, 40.0)));
+        self.tabs(ui, Rect::from_min_size(bar.min, vec2(TABS, 40.0)));
 
         let me = Rect::from_min_max(pos2(bar.right() - 40.0, bar.top()), bar.max);
         self.profile_button(ui, me);
         let level = Rect::from_min_max(
-            pos2(bar.left() + 292.0, bar.top()),
+            pos2(bar.left() + TABS + 10.0, bar.top()),
             pos2(me.left() - 10.0, bar.bottom()),
         );
         self.glass_slider(ui, level);
+        if self.tab == Tab::SoundCloud {
+            // The website is much wider. See `cloud_page`.
+            return;
+        }
 
         let mut top = bar.bottom() + 12.0;
         if self.tab == Tab::Search {
@@ -734,17 +837,24 @@ impl Launcher {
     fn tabs(&mut self, ui: &mut egui::Ui, bar: Rect) {
         self.glass.draw(ui.painter(), bar, Look::panel(1000.0));
         let names = [
-            (Tab::Home, "Home"),
-            (Tab::Search, "Search"),
-            (Tab::Library, "Library"),
-            (Tab::Lyrics, "Lyrics"),
+            (Tab::Home, "Home", 0.0),
+            (Tab::Search, "Search", 0.17),
+            (Tab::Library, "Library", 0.355),
+            (Tab::Lyrics, "Lyrics", 0.545),
+            (Tab::SoundCloud, "SoundCloud", 0.725),
         ];
         let inner = bar.shrink(4.0);
-        let step = inner.width() / names.len() as f32;
+        // The last number of each tab is where it starts, as part of the bar.
+        let edge = |i: usize| names.get(i).map_or(1.0, |n| n.2) * inner.width();
         let place = |i: f32| {
-            Rect::from_min_size(inner.min + vec2(step * i, 0.0), vec2(step, inner.height()))
+            let (from, part) = (i.floor() as usize, i.fract());
+            let x = |i| inner.left() + egui::lerp(edge(i)..=edge(i + 1), part);
+            Rect::from_min_max(
+                pos2(x(from), inner.top()),
+                pos2(x(from + 1), inner.bottom()),
+            )
         };
-        let chosen = names.iter().position(|(t, _)| *t == self.tab).unwrap_or(0) as f32;
+        let chosen = names.iter().position(|(t, ..)| *t == self.tab).unwrap_or(0) as f32;
         let id = ui.scope_id().with("tab drop");
         let at = ui.ctx().animate_value_with_time(id, chosen, 0.22);
         // The drop gets longer and flatter while it moves.
@@ -754,7 +864,7 @@ impl Launcher {
         if self.tab != Tab::Profile {
             self.glass.draw(ui.painter(), drop, Look::control(0.5));
         }
-        for (i, (tab, name)) in names.into_iter().enumerate() {
+        for (i, (tab, name, _)) in names.into_iter().enumerate() {
             let rect = place(i as f32);
             let response = ui.interact(rect, ui.scope_id().with(name), Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
@@ -777,6 +887,27 @@ impl Launcher {
         }
     }
 
+    /// The frame of the website, and two buttons it needs. Gives the place for the site itself.
+    fn cloud_page(&self, ui: &mut egui::Ui, area: Rect) -> Rect {
+        let pill = |x: f32, width: f32| {
+            Rect::from_min_size(pos2(area.left() + x, area.top() + 3.0), vec2(width, 34.0))
+        };
+        let back = draw::pill(ui, &self.glass, "Back", pill(0.0, 80.0), None, true);
+        let name = "SoundCloud home";
+        let home = draw::pill(ui, &self.glass, name, pill(90.0, 150.0), None, true);
+        if let Some(cloud) = &self.cloud {
+            if back {
+                cloud.back();
+            }
+            if home {
+                cloud.home();
+            }
+        }
+        let panel = Rect::from_min_max(area.min + vec2(0.0, 52.0), area.max);
+        self.glass.draw(ui.painter(), panel, Look::panel(14.0));
+        panel.shrink(6.0)
+    }
+
     /// Like the slider in iOS 27: from more clear to more tinted.
     fn glass_slider(&mut self, ui: &mut egui::Ui, place: Rect) {
         self.glass.draw(ui.painter(), place, Look::panel(1000.0));
@@ -795,6 +926,12 @@ impl Launcher {
             &mut percent,
         ) {
             self.glass.level = percent / 100.0;
+        }
+    }
+
+    fn show_cloud(&mut self, ui: &egui::Ui, place: Option<Rect>) {
+        if let Some(cloud) = &mut self.cloud {
+            cloud.show(place, ui.ctx().pixels_per_point());
         }
     }
 
@@ -833,9 +970,10 @@ impl Launcher {
 }
 
 impl eframe::App for Launcher {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.images.receive(ctx);
         self.read_player();
+        self.read_cloud(ctx, frame);
         let (login, token) = {
             let mut shared = self.shared.lock().unwrap();
             (shared.login, shared.player_token.take())
@@ -864,20 +1002,24 @@ impl eframe::App for Launcher {
         let full = ui.max_rect();
         if self.full_screen {
             self.full_screen_view(ui, full);
+            self.show_cloud(ui, None);
             return;
         }
         let mut inner = full.shrink(16.0);
         inner.min.y = full.top() + BAR;
         let left = Rect::from_min_size(inner.min, vec2(COVER, inner.height()));
         let mut area = Rect::from_min_max(pos2(left.right() + 24.0, inner.top()), inner.max);
-        self.scene(ui, full, left);
-        self.window_bar(ui, full);
-        self.player_controls(ui, left);
-
         let (login, error) = {
             let shared = self.shared.lock().unwrap();
             (shared.login, shared.error.clone())
         };
+        let site = login == Login::In && self.tab == Tab::SoundCloud;
+        self.scene(ui, full, (!site).then_some(left));
+        self.window_bar(ui, full);
+        if !site {
+            self.player_controls(ui, left);
+        }
+
         if let Some(message) = self.broken.clone().or(error) {
             let line = Rect::from_min_max(pos2(area.left(), area.bottom() - 32.0), area.max);
             area.max.y -= 42.0;
@@ -890,12 +1032,37 @@ impl eframe::App for Launcher {
             Login::In => self.library_panel(ui),
             other => self.login_panel(ui, other == Login::Waiting),
         });
+        // The tab can change while it is drawn. Then the site waits for the next frame.
+        let place = (site && self.tab == Tab::SoundCloud).then(|| {
+            let wide = Rect::from_min_max(pos2(inner.left(), area.top()), area.max);
+            self.cloud_page(ui, wide)
+        });
+        self.show_cloud(ui, place);
         self.glass.window_rim(ui.painter());
     }
 
     fn on_exit(&mut self) {
         save_setting("volume", self.volume);
         save_setting("glass", self.glass.level);
+    }
+}
+
+fn send(on_cloud: bool, player: &Option<Player>, cloud: &Option<Cloud>, command: Command) {
+    if on_cloud {
+        let Some(c) = cloud else { return };
+        match command {
+            Command::Toggle => c.toggle(),
+            Command::Next => c.next(),
+            Command::Previous => c.previous(),
+            Command::Seek(to) => c.seek(to),
+        }
+    } else if let Some(p) = player {
+        match command {
+            Command::Toggle => p.toggle(),
+            Command::Next => p.next(),
+            Command::Previous => p.previous(),
+            Command::Seek(to) => p.seek(to),
+        }
     }
 }
 
@@ -1041,6 +1208,19 @@ fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, at: egui::Pos2
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_start_takes_over() {
+        let mut turn = Turn::default();
+        assert_eq!(turn.hear(false, true), Heard::Show);
+        assert_eq!(turn.hear(true, true), Heard::TakeOver);
+        // Spotify was still playing when it was told to pause.
+        assert_eq!(turn.hear(false, true), Heard::Ignore);
+        assert_eq!(turn.hear(false, false), Heard::Ignore);
+        assert_eq!(turn.hear(true, true), Heard::Show);
+        assert_eq!(turn.hear(false, true), Heard::TakeOver);
+        assert_eq!(turn.hear(true, true), Heard::Ignore);
+    }
 
     #[test]
     fn queue_keeps_the_picked_song() {

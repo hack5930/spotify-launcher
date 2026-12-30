@@ -43,12 +43,16 @@ impl Activity {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let start = now.saturating_sub(playing.position()).as_secs();
-        let id = playing.uri.strip_prefix("spotify:track:");
+        let link = match playing.uri.strip_prefix("spotify:track:") {
+            Some(id) => Some(format!("https://open.spotify.com/track/{id}")),
+            // Songs from SoundCloud are named by their page.
+            None => Some(playing.uri.clone()).filter(|uri| uri.starts_with("https://")),
+        };
         Self {
             title: playing.title.clone(),
             artist: playing.artist.clone(),
             cover: playing.cover.clone(),
-            link: id.map(|id| format!("https://open.spotify.com/track/{id}")),
+            link,
             start,
             end: start + playing.length.as_secs(),
         }

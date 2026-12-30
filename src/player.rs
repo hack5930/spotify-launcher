@@ -116,6 +116,10 @@ impl Player {
         self.run("player?.togglePlay()");
     }
 
+    pub fn pause(&self) {
+        self.run("player?.pause()");
+    }
+
     pub fn next(&self) {
         self.run("player?.nextTrack()");
     }
@@ -151,7 +155,7 @@ fn parse(text: &str) -> Option<Event> {
     })
 }
 
-fn playing(value: &Value) -> Option<Playing> {
+pub fn playing(value: &Value) -> Option<Playing> {
     let millis = |name: &str| Duration::from_millis(value[name].as_f64().unwrap_or(0.0) as u64);
     Some(Playing {
         uri: value["uri"].as_str()?.into(),
