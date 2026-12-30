@@ -67,14 +67,9 @@ impl Launcher {
         (uri, title): (&str, &str),
         here: Option<Here<'_>>,
     ) {
-        let can_queue = self.device.is_some() && self.playing.is_some() && !self.turn.on_cloud;
         let todo = &mut self.todo;
         menu(row, dots, |ui| {
-            if ui
-                .add_enabled(can_queue, egui::Button::new("Add to queue"))
-                .on_disabled_hover_text("Play a song from Spotify first")
-                .clicked()
-            {
+            if ui.button("Add to queue").clicked() {
                 todo.push(Do::Queue {
                     uri: uri.into(),
                     title: title.into(),
@@ -231,11 +226,7 @@ impl Launcher {
                     self.need_sets(&mut self.shared.lock().unwrap(), Kind::Playlists);
                 }
                 Do::Like(uri, on) => self.like(&uri, on),
-                Do::Queue { uri, title } => {
-                    if let Some(device) = self.device.clone() {
-                        self.ask(Request::Queue { device, uri, title });
-                    }
-                }
+                Do::Queue { uri, title } => self.queue(uri, title),
                 // More songs of this list are on their way. Changing it now would mix up places.
                 Do::Edit(edit) if self.list_is_loading(&edit) => self.todo.push(Do::Edit(edit)),
                 Do::Edit(edit) => self.edit(edit),

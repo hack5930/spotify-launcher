@@ -166,6 +166,8 @@ struct Launcher {
     wheeled: Option<(String, Duration, Instant)>,
     /// Picked before the player was ready. Starts as soon as it is.
     waiting: Option<Play>,
+    /// Songs (URI and title) queued while nothing played.
+    later: Vec<(String, String)>,
     volume: f32,
     muted: bool,
     tab: Tab,
@@ -228,6 +230,7 @@ impl Launcher {
             seeking: None,
             wheeled: None,
             waiting: None,
+            later: Vec::new(),
             volume: load_setting("volume", 0.5),
             muted: false,
             tab: Tab::Home,
@@ -270,32 +273,68 @@ impl Launcher {
                     }
                 }
                 Event::NotReady => self.device = None,
-                Event::State(playing) => {
-                    let plays = playing.as_ref().is_some_and(|p| !p.paused);
-                    match self.turn.hear(false, plays) {
-                        Heard::Show => {}
-                        Heard::Ignore => continue,
-                        Heard::TakeOver => {
-                            if let Some(cloud) = &self.cloud {
-                                cloud.pause();
-                            }
-                        }
-                    }
-                    let uri = |p: &Option<Playing>| {
-                        let p = p.as_ref()?;
-                        p.library_uri().map(str::to_owned)
-                    };
-                    let (old, new) = (uri(&self.playing), uri(&playing));
-                    if let Some(new) = new.filter(|new| old.as_ref() != Some(new)) {
-                        // Ask again for every new song. It may have changed on the phone.
-                        self.shared.lock().unwrap().saved.remove(&new);
-                    }
-                    self.playing = playing;
-                }
+                Event::State(playing) => self.spotify_plays(playing),
                 Event::Error(message) => {
                     self.shared.lock().unwrap().error = Some(format!("Player: {message}"));
                 }
             }
+        }
+    }
+
+    fn spotify_plays(&mut self, playing: Option<Playing>) {
+        let plays = playing.as_ref().is_some_and(|p| !p.paused);
+        match self.turn.hear(false, plays) {
+            Heard::Show => {}
+            Heard::Ignore => return,
+            Heard::TakeOver => {
+                if let Some(cloud) = &self.cloud {
+                    cloud.pause();
+                }
+            }
+        }
+        let uri = |p: &Option<Playing>| {
+            let p = p.as_ref()?;
+            p.library_uri().map(str::to_owned)
+        };
+        let (old, new) = (uri(&self.playing), uri(&playing));
+        if let Some(new) = new.filter(|new| old.as_ref() != Some(new)) {
+            // Ask again for every new song. It may have changed on the phone.
+            self.shared.lock().unwrap().saved.remove(&new);
+        }
+        self.playing = playing;
+        if plays && let Some(device) = &self.device {
+            // Spotify has a queue again, so it can take the songs that wait.
+            for (uri, title) in std::mem::take(&mut self.later) {
+                let device = device.clone();
+                self.ask(Request::Queue { device, uri, title });
+            }
+        }
+    }
+
+    /// Spotify has no queue while nothing plays there. Then the song waits here.
+    fn queue(&mut self, uri: String, title: String) {
+        if let Some(device) = self.device.clone()
+            && self.playing.is_some()
+            && !self.turn.on_cloud
+        {
+            self.ask(Request::Queue { device, uri, title });
+            return;
+        }
+        let text = format!("Added {title} to the queue");
+        self.shared.lock().unwrap().notice = Some((text, Instant::now()));
+        self.later.push((uri, title));
+    }
+
+    /// Play or pause. With nothing on the player, starts the songs that wait.
+    fn toggle(&mut self) {
+        if self.playing.is_some() {
+            self.send(Command::Toggle);
+        } else if !self.later.is_empty() {
+            let songs = std::mem::take(&mut self.later).into_iter();
+            self.play(Play::Songs {
+                uris: songs.map(|(uri, _)| uri).collect(),
+                position: 0,
+            });
         }
     }
 
@@ -358,9 +397,14 @@ impl Launcher {
         );
         self.glass.draw(ui.painter(), card, Look::panel(30.0));
 
+        let waiting = match self.later.as_slice() {
+            [(_, title)] => format!("Next: {title}"),
+            songs => format!("{} songs wait. Press play", songs.len()),
+        };
         let (title, artist) = match &self.playing {
             Some(p) => (p.title.as_str(), p.artist.as_str()),
             None if self.waiting.is_some() => ("Starting player...", ""),
+            None if !self.later.is_empty() => ("Queue is ready", waiting.as_str()),
             None => ("Nothing playing", "Pick a song"),
         };
         let line = |y: f32, h: f32| {
@@ -411,9 +455,15 @@ impl Launcher {
             |p, c, col| draw::skip(p, c, col, -1.0),
         );
         let name = if paused { "Play" } else { "Pause" };
-        let toggle = button(ui, glass, name, middle, 28.0, on, |p, c, col| {
-            draw::play_pause(p, c, col, !paused)
-        });
+        let toggle = button(
+            ui,
+            glass,
+            name,
+            middle,
+            28.0,
+            on || !self.later.is_empty(),
+            |p, c, col| draw::play_pause(p, c, col, !paused),
+        );
         let next = button(ui, glass, "Next", middle + side, 21.0, on, |p, c, col| {
             draw::skip(p, c, col, 1.0)
         });
@@ -428,11 +478,10 @@ impl Launcher {
             draw::full_screen(p, c, col, inward)
         });
         self.heart_button(ui, pos2(line(0.0, 0.0).left() + 15.0, middle.y));
-        for (pressed, command) in [
-            (back, Command::Previous),
-            (toggle, Command::Toggle),
-            (next, Command::Next),
-        ] {
+        if toggle {
+            self.toggle();
+        }
+        for (pressed, command) in [(back, Command::Previous), (next, Command::Next)] {
             if pressed {
                 self.send(command);
             }
@@ -551,8 +600,8 @@ impl Launcher {
         }
         // Space must still type in the search box and press focused buttons.
         let free = ctx.memory(|m| m.focused().is_none());
-        if free && self.playing.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            self.send(Command::Toggle);
+        if free && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.toggle();
         }
     }
 
@@ -812,6 +861,7 @@ impl Launcher {
         self.device = None;
         self.playing = None;
         self.waiting = None;
+        self.later.clear();
         self.open = None;
         self.tab = Tab::Home;
         self.ask(Request::Logout);
