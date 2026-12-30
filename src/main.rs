@@ -443,14 +443,26 @@ impl Launcher {
         let on = self.playing.is_some();
         let paused = self.playing.as_ref().is_none_or(|p| p.paused);
         let middle = pos2(card.center().x, card.top() + 126.0);
-        let side = vec2(66.0, 0.0);
+        let row = control_row(card.width());
+        let side = vec2(row.skip_offset, 0.0);
         let glass = &self.glass;
+        // Full screen sits at top-left, balanced with the song menu dots at top-right.
+        let name = if self.full_screen {
+            "Exit full screen (Esc)"
+        } else {
+            "Full screen (F11)"
+        };
+        let corner = pos2(line(0.0, 0.0).left() + 10.0, card.top() + 27.0);
+        let inward = self.full_screen;
+        let resize = button(ui, glass, name, corner, 12.0, true, |p, c, col| {
+            draw::full_screen(p, c, col, inward)
+        });
         let back = button(
             ui,
             glass,
             "Previous",
             middle - side,
-            21.0,
+            row.skip_r,
             on,
             |p, c, col| draw::skip(p, c, col, -1.0),
         );
@@ -460,24 +472,22 @@ impl Launcher {
             glass,
             name,
             middle,
-            28.0,
+            row.play_r,
             on || !self.later.is_empty(),
             |p, c, col| draw::play_pause(p, c, col, !paused),
         );
-        let next = button(ui, glass, "Next", middle + side, 21.0, on, |p, c, col| {
-            draw::skip(p, c, col, 1.0)
-        });
-        let name = if self.full_screen {
-            "Exit full screen (Esc)"
-        } else {
-            "Full screen (F11)"
-        };
-        let corner = pos2(line(0.0, 0.0).right() - 15.0, middle.y);
-        let inward = self.full_screen;
-        let resize = button(ui, glass, name, corner, 16.0, true, |p, c, col| {
-            draw::full_screen(p, c, col, inward)
-        });
-        self.heart_button(ui, pos2(line(0.0, 0.0).left() + 15.0, middle.y));
+        let next = button(
+            ui,
+            glass,
+            "Next",
+            middle + side,
+            row.skip_r,
+            on,
+            |p, c, col| draw::skip(p, c, col, 1.0),
+        );
+        let outer = vec2(row.outer_offset, 0.0);
+        self.heart_button(ui, middle - outer, row.outer_r);
+        self.loop_button(ui, middle + outer, row.outer_r);
         if toggle {
             self.toggle();
         }
@@ -497,7 +507,7 @@ impl Launcher {
     }
 
     /// Adds the current song to Liked Songs, or removes it. Also for songs Spotify picked itself.
-    fn heart_button(&self, ui: &mut egui::Ui, center: egui::Pos2) {
+    fn heart_button(&self, ui: &mut egui::Ui, center: egui::Pos2, radius: f32) {
         let uri = self.playing.as_ref().and_then(|p| p.library_uri());
         let (saved, cannot_save) = {
             let mut shared = self.shared.lock().unwrap();
@@ -515,7 +525,7 @@ impl Launcher {
             _ => "Add to Liked Songs",
         };
         let on = uri.is_some();
-        let clicked = button(ui, &self.glass, name, center, 16.0, on, |p, c, color| {
+        let clicked = button(ui, &self.glass, name, center, radius, on, |p, c, color| {
             draw::heart(p, c, if saved { GREEN } else { color }, saved)
         });
         let Some(uri) = uri.filter(|_| clicked) else {
@@ -526,6 +536,44 @@ impl Launcher {
             return;
         }
         self.like(uri, !saved);
+    }
+
+    fn loop_button(&mut self, ui: &mut egui::Ui, center: egui::Pos2, radius: f32) {
+        let on = self.playing.is_some();
+        let looping = self.playing.as_ref().is_some_and(|p| p.repeat_one);
+        let name = if looping { "Stop looping" } else { "Loop song" };
+        if draw::toggle_button(
+            ui,
+            &self.glass,
+            name,
+            center,
+            radius,
+            on,
+            looping,
+            draw::repeat_one,
+        ) {
+            self.set_repeat(!looping);
+        }
+    }
+
+    fn set_repeat(&mut self, on: bool) {
+        if self.turn.on_cloud {
+            if let Some(cloud) = &self.cloud {
+                cloud.set_repeat(on);
+                if let Some(p) = &mut self.playing {
+                    p.repeat_one = on;
+                }
+            }
+            return;
+        }
+        let Some(device) = self.device.clone() else {
+            self.shared.lock().unwrap().error = Some("Player is not ready yet".into());
+            return;
+        };
+        if let Some(p) = &mut self.playing {
+            p.repeat_one = on;
+        }
+        self.ask(Request::Repeat { device, on });
     }
 
     /// Replaces the bar of Windows: move the window, minimize, full screen, close.
@@ -1050,10 +1098,21 @@ impl eframe::App for Launcher {
         self.images.receive(ctx);
         self.read_player();
         self.read_cloud(ctx, frame);
-        let (login, token) = {
+        let (login, token, repeat_failed) = {
             let mut shared = self.shared.lock().unwrap();
-            (shared.login, shared.player_token.take())
+            (
+                shared.login,
+                shared.player_token.take(),
+                shared.repeat_failed.take(),
+            )
         };
+        if let Some(back) = repeat_failed
+            && !self.turn.on_cloud
+            && let Some(p) = &mut self.playing
+            && p.repeat_one == !back
+        {
+            p.repeat_one = back;
+        }
         if let Some(player) = &self.player {
             if login == Login::In && self.page_loaded && !self.connected {
                 self.connected = true;
@@ -1205,6 +1264,32 @@ fn load_setting(name: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+struct ControlRow {
+    skip_offset: f32,
+    outer_offset: f32,
+    play_r: f32,
+    skip_r: f32,
+    outer_r: f32,
+}
+
+/// Symmetric offsets and radii for Heart, Previous, Play, Next, and Loop.
+fn control_row(card_width: f32) -> ControlRow {
+    let usable = card_width - 44.0;
+    let scale = (usable / 240.0).min(1.0);
+    let play_r = 28.0 * scale;
+    let skip_r = 21.0 * scale;
+    let outer_r = 16.0 * scale;
+    let outer_offset = usable / 2.0 - outer_r + 1.0;
+    let skip_offset = ((play_r + outer_offset - outer_r) / 2.0).min(66.0);
+    ControlRow {
+        skip_offset,
+        outer_offset,
+        play_r,
+        skip_r,
+        outer_r,
+    }
+}
+
 /// Songs to send to Spotify, so Next and Previous follow the list.
 fn queue_around(songs: &[Song], picked: usize) -> (Vec<String>, usize) {
     let start = picked.saturating_sub(20);
@@ -1319,6 +1404,19 @@ mod tests {
         assert_eq!(turn.hear(true, true), Heard::Show);
         assert_eq!(turn.hear(false, true), Heard::TakeOver);
         assert_eq!(turn.hear(true, true), Heard::Ignore);
+    }
+
+    #[test]
+    fn control_row_never_overlaps() {
+        for width in [180.0_f32, 252.0, 286.0, 320.0, 414.0, 470.0] {
+            let r = control_row(width);
+            // Leave room for the hover/press swell of one button (1.5 * 1.4 = 2.1).
+            let play_to_skip = r.skip_offset - r.play_r - r.skip_r;
+            let skip_to_outer = r.outer_offset - r.outer_r - (r.skip_offset + r.skip_r);
+            assert!(play_to_skip > 2.5, "width {width}: {play_to_skip}");
+            assert!(skip_to_outer > 2.5, "width {width}: {skip_to_outer}");
+            assert!(r.outer_offset + r.outer_r < width / 2.0, "width {width}");
+        }
     }
 
     #[test]

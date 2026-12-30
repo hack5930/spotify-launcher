@@ -312,6 +312,21 @@ pub fn button(
     enabled: bool,
     icon: impl FnOnce(&egui::Painter, Pos2, Color32),
 ) -> bool {
+    toggle_button(ui, glass, name, center, radius, enabled, false, icon)
+}
+
+/// The same button, highlighted in green when `active`.
+#[allow(clippy::too_many_arguments)]
+pub fn toggle_button(
+    ui: &mut egui::Ui,
+    glass: &Glass,
+    name: &str,
+    center: Pos2,
+    radius: f32,
+    enabled: bool,
+    active: bool,
+    icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> bool {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -323,20 +338,33 @@ pub fn button(
     let glow = press_glow(ui, &response, enabled);
     // Glass swells a little under the pointer.
     let rect = rect.expand(1.5 * glow);
-    glass.draw(ui.painter(), rect, Look::control(glow));
+    let lit = active && enabled;
+    let look = if lit {
+        Look {
+            tint: GREEN,
+            strength: 0.28,
+            ..Look::control(glow)
+        }
+    } else {
+        Look::control(glow)
+    };
+    glass.draw(ui.painter(), rect, look);
     if response.has_focus() {
         ui.painter()
             .circle_stroke(center, radius, Stroke::new(2.0, GREEN));
+    } else if lit {
+        ui.painter().circle_stroke(
+            center,
+            radius + 1.5 * glow,
+            Stroke::new(1.5, GREEN.gamma_multiply(0.85)),
+        );
     }
-    icon(
-        ui.painter(),
-        center,
-        if enabled {
-            Color32::WHITE
-        } else {
-            Color32::from_white_alpha(70)
-        },
-    );
+    let color = match (enabled, lit) {
+        (false, _) => Color32::from_white_alpha(70),
+        (true, true) => GREEN,
+        (true, false) => Color32::WHITE,
+    };
+    icon(ui.painter(), center, color);
     response.on_hover_text(name).clicked()
 }
 
@@ -397,6 +425,44 @@ pub fn speaker(p: &egui::Painter, c: Pos2, color: Color32, silent: bool) {
             p.add(egui::Shape::line(arc, stroke));
         }
     }
+}
+
+/// Loop-one arrows with a small 1 in the middle.
+pub fn repeat_one(p: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let top = vec![
+        c + vec2(-6.2, -0.4),
+        c + vec2(-6.2, -2.6),
+        c + vec2(-4.4, -4.4),
+        c + vec2(5.4, -4.4),
+    ];
+    p.add(egui::Shape::line(top, stroke));
+    p.add(egui::Shape::line(
+        vec![
+            c + vec2(3.4, -6.3),
+            c + vec2(5.4, -4.4),
+            c + vec2(3.4, -2.5),
+        ],
+        stroke,
+    ));
+    let bottom = vec![
+        c + vec2(6.2, 0.4),
+        c + vec2(6.2, 2.6),
+        c + vec2(4.4, 4.4),
+        c + vec2(-5.4, 4.4),
+    ];
+    p.add(egui::Shape::line(bottom, stroke));
+    p.add(egui::Shape::line(
+        vec![
+            c + vec2(-3.4, 6.3),
+            c + vec2(-5.4, 4.4),
+            c + vec2(-3.4, 2.5),
+        ],
+        stroke,
+    ));
+    let one = Stroke::new(1.4, color);
+    p.line_segment([c + vec2(0.4, -2.1), c + vec2(0.4, 2.2)], one);
+    p.line_segment([c + vec2(0.4, -2.1), c + vec2(-1.0, -1.0)], one);
 }
 
 /// Two corners, pointing out or in.

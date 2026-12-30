@@ -17,6 +17,7 @@ pub struct Playing {
     pub first_artist: String,
     pub cover: Option<String>,
     pub paused: bool,
+    pub repeat_one: bool,
     pub length: Duration,
     position: Duration,
     read_at: Instant,
@@ -165,6 +166,7 @@ pub fn playing(value: &Value) -> Option<Playing> {
         first_artist: value["firstArtist"].as_str().unwrap_or("").into(),
         cover: crate::api::image_url(&value["images"], 640),
         paused: value["paused"].as_bool().unwrap_or(true),
+        repeat_one: value["repeatMode"].as_u64() == Some(2),
         length: millis("duration"),
         position: millis("position"),
         read_at: Instant::now(),
@@ -187,6 +189,17 @@ mod tests {
         assert_eq!(p.library_uri(), Some("spotify:track:a"));
         assert_eq!(p.position(), Duration::from_millis(1500));
         assert_eq!(p.cover.as_deref(), Some("big"));
+        assert!(!p.repeat_one);
+        for (mode, expect) in [(0, false), (1, false), (2, true)] {
+            let text = format!(
+                r#"{{"type":"state","value":{{"uri":"spotify:track:b","title":"Song",
+                "paused":false,"position":0,"duration":60000,"repeatMode":{mode}}}}}"#
+            );
+            let Some(Event::State(Some(p))) = parse(&text) else {
+                panic!("not a state")
+            };
+            assert_eq!(p.repeat_one, expect, "repeatMode {mode}");
+        }
         assert!(matches!(
             parse(r#"{"type":"state","value":null}"#),
             Some(Event::State(None))

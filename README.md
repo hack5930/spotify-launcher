@@ -8,6 +8,7 @@ A custom Spotify launcher and player for Windows, made in Rust. It plays music b
 - Play, pause, next, previous, seek and volume
 - Manage songs and playlists: right-click or "..." (or drag a song) to add, remove, move, queue, create, rename and delete
 - Heart button: add the current song to Liked Songs, also when Spotify picked it
+- Loop button: play the current song again and again (Spotify and SoundCloud)
 - SoundCloud tab: the real website, with its song on the player card
 - Timed lyrics
 - Profile page with your top artists and songs

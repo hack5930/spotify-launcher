@@ -229,6 +229,8 @@ pub struct Shared {
     pub notice: Option<(String, Instant)>,
     /// A token the web player asked for.
     pub player_token: Option<String>,
+    /// Previous loop state to restore after a failed repeat request.
+    pub repeat_failed: Option<bool>,
 }
 
 impl Shared {
@@ -259,6 +261,11 @@ pub enum Request {
         device: String,
         uri: String,
         title: String,
+    },
+    /// Loop the current song, or turn looping off.
+    Repeat {
+        device: String,
+        on: bool,
     },
     Play {
         device: String,
@@ -389,6 +396,7 @@ impl Worker {
                 Request::Save { uri, on } => self.save(&uri, on),
                 Request::Edit(edit) => self.edit(&edit),
                 Request::Queue { device, uri, title } => self.queue(&device, &uri, &title),
+                Request::Repeat { device, on } => self.repeat(&device, on),
                 Request::Play { device, what } => self.play(&device, &what),
             };
             if let Err(message) = result {
@@ -708,6 +716,15 @@ impl Worker {
         Ok(())
     }
 
+    fn repeat(&mut self, device: &str, on: bool) -> Result<(), String> {
+        let result = self.send("PUT", &repeat_url(device, on), &Value::Null);
+        if result.is_err() {
+            // The loop button changed at once on the click. Take that back.
+            self.shared.lock().unwrap().repeat_failed = Some(!on);
+        }
+        result.map(|_| ())
+    }
+
     /// Problems stay quiet: the heart is then just empty, and adding a song twice does no harm.
     fn check_saved(&mut self, uri: &str) {
         let Ok(answer) = self.get(&library_url("/contains", uri)) else {
@@ -829,6 +846,15 @@ fn library_url(path: &str, uri: &str) -> String {
         .append_pair("uris", uri)
         .finish();
     format!("{API}/me/library{path}?{query}")
+}
+
+fn repeat_url(device: &str, on: bool) -> String {
+    let state = if on { "track" } else { "off" };
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("state", state)
+        .append_pair("device_id", device)
+        .finish();
+    format!("{API}/me/player/repeat?{query}")
 }
 
 fn songs_url(source: &Source, start: usize) -> String {
@@ -1197,6 +1223,18 @@ mod tests {
         assert_eq!(
             library_url("/contains", "spotify:track:a"),
             "https://api.spotify.com/v1/me/library/contains?uris=spotify%3Atrack%3Aa"
+        );
+    }
+
+    #[test]
+    fn repeat_urls() {
+        assert_eq!(
+            repeat_url("dev 1", true),
+            "https://api.spotify.com/v1/me/player/repeat?state=track&device_id=dev+1"
+        );
+        assert_eq!(
+            repeat_url("dev 1", false),
+            "https://api.spotify.com/v1/me/player/repeat?state=off&device_id=dev+1"
         );
     }
 

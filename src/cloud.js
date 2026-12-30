@@ -12,6 +12,14 @@
 
   let sound = null;
   let sentAt = 0;
+  // Matches Spotify's repeat_mode: 0 off, 1 all, 2 one.
+  const repeatMode = () => {
+    const btn = document.querySelector(".repeatControl");
+    if (!btn) return 0;
+    if (btn.classList.contains("m-one")) return 2;
+    if (btn.classList.contains("m-all")) return 1;
+    return 0;
+  };
   const report = () => {
     if (!sound) return;
     sentAt = Date.now();
@@ -28,8 +36,12 @@
       paused: sound.paused,
       position: sound.currentTime * 1000,
       duration: Number.isFinite(sound.duration) ? sound.duration * 1000 : 0,
+      repeatMode: repeatMode(),
     }));
   };
+  document.addEventListener("click", (e) => {
+    if (e.target.closest?.(".repeatControl")) setTimeout(report, 0);
+  });
 
   // The volume of the site times the volume of the launcher.
   const proto = HTMLMediaElement.prototype;
@@ -67,11 +79,35 @@
     if (handlers[name]) handlers[name]({ action: name });
     else document.querySelector(button)?.click();
   };
+  // SoundCloud cycles m-none -> m-all -> m-one -> m-none.
+  let repeatTimer = null;
+  const setRepeat = (on) => {
+    clearTimeout(repeatTimer);
+    let tries = 0;
+    const step = () => {
+      const btn = document.querySelector(".repeatControl");
+      if (!btn) {
+        report();
+        return;
+      }
+      const mode = repeatMode();
+      if ((on ? mode === 2 : mode === 0) || tries >= 3) {
+        report();
+        return;
+      }
+      btn.click();
+      tries++;
+      if (repeatMode() !== mode) step();
+      else repeatTimer = setTimeout(step, 80);
+    };
+    step();
+  };
   window.__launcher = {
     pause() { if (sound && !sound.paused) press("pause", ".playControl"); },
     toggle() { press(sound && !sound.paused ? "pause" : "play", ".playControl"); },
     next() { press("nexttrack", ".skipControl__next"); },
     previous() { press("previoustrack", ".skipControl__previous"); },
+    repeat(on) { setRepeat(Boolean(on)); },
     seek(seconds) {
       if (handlers.seekto) handlers.seekto({ action: "seekto", seekTime: seconds });
       else if (sound) sound.currentTime = seconds;

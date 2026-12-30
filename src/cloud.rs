@@ -125,6 +125,10 @@ impl Cloud {
         self.run("window.__launcher?.previous()");
     }
 
+    pub fn set_repeat(&self, on: bool) {
+        self.run(&format!("window.__launcher?.repeat({on})"));
+    }
+
     pub fn seek(&self, to: Duration) {
         self.run(&format!("window.__launcher?.seek({})", to.as_secs_f32()));
     }
@@ -198,6 +202,18 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((odd.uri.as_str(), odd.cover), ("soundcloud:T", None));
+        assert!(!odd.repeat_one);
+        for (mode, expect) in [(0, false), (1, false), (2, true)] {
+            let text = format!(
+                r#"{{"uri":"https://soundcloud.com/a/t","title":"T","paused":false,
+                "position":0,"duration":60000,"repeatMode":{mode}}}"#
+            );
+            assert_eq!(
+                parse(&text).unwrap().repeat_one,
+                expect,
+                "repeatMode {mode}"
+            );
+        }
         assert!(parse("junk").is_none());
     }
 
